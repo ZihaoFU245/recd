@@ -3,6 +3,7 @@ package recorder
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,8 @@ import (
 const (
 	maxResponseBodyBytes = 16 << 20
 	retryWait            = time.Second
+	minTrackRetryWindow  = 45 * time.Second
+	maxTrackRetryDelay   = 2 * time.Second
 )
 
 // requestError tells the monitor to obtain a fresh room session quickly.
@@ -28,6 +31,7 @@ const (
 type requestError struct {
 	err          error
 	retrySameURL bool
+	status       int
 }
 
 func (e *requestError) Error() string { return e.err.Error() }
@@ -43,13 +47,17 @@ type trackWorker struct {
 
 	bodyBuf bytes.Buffer
 
-	lastSeq        uint64
-	haveLastSeq    bool
-	initURL        string
-	duration       float64
-	size           int64
-	mediaEnd       time.Time
-	targetDuration float64
+	lastSeq         uint64
+	haveLastSeq     bool
+	initURL         string
+	initHash        [sha256.Size]byte
+	haveInitHash    bool
+	duration        float64
+	size            int64
+	mediaEnd        time.Time
+	targetDuration  float64
+	missedSegments  uint64
+	segmentsWritten uint64
 }
 
 type trackProgress struct {
@@ -177,10 +185,13 @@ func (w *trackWorker) fetchPlaylist(ctx context.Context) (*m3u8.MediaPlaylist, e
 	}
 	playlist, listType, err := m3u8.DecodeFrom(bytes.NewReader(body), true)
 	if err != nil {
-		return nil, fmt.Errorf("parse %s playlist: %w", w.name, err)
+		return nil, &requestError{
+			err:          fmt.Errorf("parse %s playlist: %w", w.name, err),
+			retrySameURL: true,
+		}
 	}
 	if listType != m3u8.MEDIA {
-		return nil, fmt.Errorf("expected media playlist for %s, got %v", w.name, listType)
+		return nil, &requestError{err: fmt.Errorf("expected media playlist for %s, got %v", w.name, listType)}
 	}
 	media := playlist.(*m3u8.MediaPlaylist)
 	w.targetDuration = media.TargetDuration
@@ -201,23 +212,22 @@ func (w *trackWorker) run(ctx context.Context, initial *m3u8.MediaPlaylist, star
 		err = w.sendProgress(ctx, events)
 	}
 	for err == nil {
-		timer := time.NewTimer(pollInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			err = ctx.Err()
-		case <-timer.C:
-			var media *m3u8.MediaPlaylist
-			media, err = w.fetchPlaylist(ctx)
-			if err == nil {
-				err = w.processPlaylist(ctx, media, 0)
-			}
-			if err == nil {
-				err = w.sendProgress(ctx, events)
-			}
+		if err = waitFor(ctx, pollInterval); err != nil {
+			break
+		}
+
+		var media *m3u8.MediaPlaylist
+		media, err = w.fetchPlaylist(ctx)
+		if err == nil {
+			err = w.processPlaylist(ctx, media, 0)
+		}
+		if err == nil {
+			err = w.sendProgress(ctx, events)
 		}
 	}
 
+	// The supervisor drains one completion event per worker, and the channel is
+	// buffered so both workers can finish concurrently during cancellation.
 	events <- trackEvent{err: err, done: true}
 }
 
@@ -276,12 +286,20 @@ func (w *trackWorker) processSegments(ctx context.Context, segments []*m3u8.Medi
 		return nil
 	}
 	if w.haveLastSeq && newSegments[0].SeqId > w.lastSeq+1 {
-		return &requestError{err: fmt.Errorf(
-			"%s missed segment(s): last=%d next=%d",
-			w.name,
-			w.lastSeq,
-			newSegments[0].SeqId,
-		)}
+		missed := newSegments[0].SeqId - w.lastSeq - 1
+		w.missedSegments += missed
+		// The CDN keeps only a short sliding window. Once a sequence has fallen
+		// out of that window it cannot be recovered from the playlist, but the
+		// later fMP4 fragments remain usable and carry their original timestamps.
+		// Keep collecting instead of splitting an otherwise healthy recording.
+		w.app.Logger.Warn("HLS media segments lost; continuing at live edge",
+			"username", w.username,
+			"track", w.name,
+			"last_sequence", w.lastSeq,
+			"next_sequence", newSegments[0].SeqId,
+			"missed", missed,
+			"missed_total", w.missedSegments,
+		)
 	}
 
 	for _, segment := range newSegments {
@@ -301,6 +319,11 @@ func (w *trackWorker) processSegments(ctx context.Context, segments []*m3u8.Medi
 		}
 		body, err := w.downloadWithRetry(ctx, w.name+" segment", segmentURL)
 		if err != nil {
+			var requestErr *requestError
+			if errors.As(err, &requestErr) && isExpiredMediaStatus(requestErr.status) {
+				w.skipExpiredSegment(segment, requestErr.status)
+				continue
+			}
 			return fmt.Errorf("%s segment seq %d: %w", w.name, segment.SeqId, err)
 		}
 		if err := writeAll(w.writer, body); err != nil {
@@ -309,6 +332,7 @@ func (w *trackWorker) processSegments(ctx context.Context, segments []*m3u8.Medi
 		w.size += int64(len(body))
 		w.lastSeq = segment.SeqId
 		w.haveLastSeq = true
+		w.segmentsWritten++
 		w.duration += segment.Duration
 		if !segment.ProgramDateTime.IsZero() {
 			w.mediaEnd = segment.ProgramDateTime.Add(durationFromSeconds(segment.Duration))
@@ -327,6 +351,31 @@ func (w *trackWorker) processSegments(ctx context.Context, segments []*m3u8.Medi
 	return nil
 }
 
+func (w *trackWorker) skipExpiredSegment(segment *m3u8.MediaSegment, status int) {
+	w.missedSegments++
+	w.lastSeq = segment.SeqId
+	w.haveLastSeq = true
+	if !segment.ProgramDateTime.IsZero() {
+		w.mediaEnd = segment.ProgramDateTime.Add(durationFromSeconds(segment.Duration))
+	} else if !w.mediaEnd.IsZero() {
+		w.mediaEnd = w.mediaEnd.Add(durationFromSeconds(segment.Duration))
+	}
+	w.app.Logger.Warn("HLS segment expired before download; continuing with later media",
+		"username", w.username,
+		"track", w.name,
+		"sequence", segment.SeqId,
+		"status", status,
+		"missed_total", w.missedSegments,
+	)
+}
+
+func isExpiredMediaStatus(status int) bool {
+	return status == http.StatusUnauthorized ||
+		status == http.StatusForbidden ||
+		status == http.StatusNotFound ||
+		status == http.StatusGone
+}
+
 func (w *trackWorker) writeInitMap(ctx context.Context, initMap *m3u8.Map) error {
 	if initMap == nil || initMap.URI == "" {
 		return nil
@@ -342,11 +391,23 @@ func (w *trackWorker) writeInitMap(ctx context.Context, initMap *m3u8.Map) error
 	if err != nil {
 		return fmt.Errorf("%s init segment: %w", w.name, err)
 	}
+	initHash := sha256.Sum256(body)
+	if w.haveInitHash && initHash == w.initHash {
+		w.initURL = initURL
+		w.app.Logger.Debug("initialization segment unchanged after URL refresh",
+			"username", w.username,
+			"track", w.name,
+			"url", safeURL(initURL),
+		)
+		return nil
+	}
 	if err := writeAll(w.writer, body); err != nil {
 		return fmt.Errorf("%s init segment write: %w", w.name, err)
 	}
 	w.size += int64(len(body))
 	w.initURL = initURL
+	w.initHash = initHash
+	w.haveInitHash = true
 	w.app.Logger.Debug("initialization segment recorded",
 		"username", w.username,
 		"track", w.name,
@@ -357,26 +418,50 @@ func (w *trackWorker) writeInitMap(ctx context.Context, initMap *m3u8.Map) error
 }
 
 func (w *trackWorker) downloadWithRetry(ctx context.Context, kind, requestURL string) ([]byte, error) {
-	body, err := w.fetchBody(ctx, kind, requestURL)
-	if err == nil {
-		return body, nil
+	started := time.Now()
+	delay := retryWait
+	window := max(minTrackRetryWindow, durationFromSeconds(6*w.targetDuration))
+	var firstErr error
+	for attempt := 1; ; attempt++ {
+		body, err := w.fetchBody(ctx, kind, requestURL)
+		if err == nil {
+			return body, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var requestErr *requestError
+		if !errors.As(err, &requestErr) || !requestErr.retrySameURL {
+			return nil, err
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		elapsed := time.Since(started)
+		if elapsed+delay > window {
+			return nil, &requestError{err: fmt.Errorf(
+				"%s stalled for %s after %d attempts: %w (first error: %v)",
+				w.name,
+				elapsed.Round(time.Second),
+				attempt,
+				err,
+				firstErr,
+			)}
+		}
+		w.app.Logger.Warn("temporary HLS request failure; retrying current recording",
+			"username", w.username,
+			"track", w.name,
+			"kind", kind,
+			"attempt", attempt,
+			"delay", delay,
+			"elapsed", elapsed.Round(time.Second),
+			"error", err,
+		)
+		if err := waitFor(ctx, delay); err != nil {
+			return nil, err
+		}
+		delay = min(delay*2, maxTrackRetryDelay)
 	}
-	var requestErr *requestError
-	if !errors.As(err, &requestErr) || !requestErr.retrySameURL {
-		return nil, err
-	}
-	timer := time.NewTimer(retryWait)
-	select {
-	case <-ctx.Done():
-		timer.Stop()
-		return nil, ctx.Err()
-	case <-timer.C:
-	}
-	body, retryErr := w.fetchBody(ctx, kind+" retry", requestURL)
-	if retryErr != nil {
-		return nil, fmt.Errorf("download failed after retry: %w (initial error: %v)", retryErr, err)
-	}
-	return body, nil
 }
 
 func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([]byte, error) {
@@ -405,7 +490,8 @@ func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([
 	if status != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
 		return nil, &requestError{
-			err: fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
+			err:    fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
+			status: status,
 			retrySameURL: status == http.StatusRequestTimeout ||
 				status == http.StatusTooManyRequests ||
 				status >= 500,
@@ -453,7 +539,8 @@ func fetchHTTPBytes(ctx context.Context, app *config.AppContext, referer, kind, 
 	if response.StatusCode() != http.StatusOK {
 		status := response.StatusCode()
 		return nil, &requestError{
-			err: fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
+			err:    fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
+			status: status,
 			retrySameURL: status == http.StatusRequestTimeout ||
 				status == http.StatusTooManyRequests ||
 				status >= 500,
@@ -502,6 +589,17 @@ func writeAll(writer io.Writer, body []byte) error {
 
 func durationFromSeconds(seconds float64) time.Duration {
 	return time.Duration(seconds * float64(time.Second))
+}
+
+func waitFor(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func resolveURL(base, uri string) (string, error) {

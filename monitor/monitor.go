@@ -230,7 +230,18 @@ func (m *Monitor) startRecorderLocked(username, hlsSource string) {
 	m.nextSession++
 	session := m.nextSession
 	runCtx, cancel := context.WithCancel(m.runCtx)
-	worker := recorder.New(m.ctx, cfg, hlsSource)
+	worker := recorder.New(m.ctx, cfg, hlsSource).WithSourceRefresher(
+		func(ctx context.Context) (string, error) {
+			online, source, err := m.checkStreamStatus(ctx, username)
+			if err != nil {
+				return "", err
+			}
+			if !online {
+				return "", nil
+			}
+			return source, nil
+		},
+	)
 	m.recorders[username] = runningRecorder{session: session, cancel: cancel}
 	m.wg.Add(1)
 	go func() {

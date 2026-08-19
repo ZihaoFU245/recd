@@ -17,22 +17,39 @@ import (
 )
 
 const (
-	segmentPollInterval = 300 * time.Millisecond
-	maxInitialAVOffset  = time.Second
-	minStallWindow      = 10 * time.Second
-	maxOutputPathTries  = 10000
+	segmentPollInterval           = 300 * time.Millisecond
+	initialAlignmentRetryInterval = 300 * time.Millisecond
+	initialAlignmentTimeout       = 5 * time.Second
+	sessionRecoveryTimeout        = 90 * time.Second
+	sessionRecoveryInitialDelay   = time.Second
+	sessionRecoveryMaxDelay       = 5 * time.Second
+	maxInitialAVOffset            = time.Second
+	minStallWindow                = 60 * time.Second
+	maxOutputPathTries            = 10000
 )
+
+// SourceRefresher obtains a newly signed master playlist URL. An empty URL
+// with a nil error means the room is no longer public.
+type SourceRefresher func(context.Context) (string, error)
 
 // Recorder performs exactly one recording session. Its caller owns lifecycle,
 // cancellation, session identity, and result delivery.
 type Recorder struct {
-	app       *config.AppContext
-	cfg       config.ChannelConfig
-	hlsSource string
+	app           *config.AppContext
+	cfg           config.ChannelConfig
+	hlsSource     string
+	refreshSource SourceRefresher
 }
 
 func New(app *config.AppContext, cfg config.ChannelConfig, hlsSource string) *Recorder {
 	return &Recorder{app: app, cfg: cfg, hlsSource: hlsSource}
+}
+
+// WithSourceRefresher lets a long-running recorder renew an expired CDN
+// session without finalizing a short clip and starting a separate output.
+func (r *Recorder) WithSourceRefresher(refresh SourceRefresher) *Recorder {
+	r.refreshSource = refresh
+	return r
 }
 
 func (r *Recorder) Run(ctx context.Context) (result Result) {
@@ -114,10 +131,7 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 		"audio_tmp", audioPath,
 	)
 
-	captureCtx, cancelCapture := context.WithCancel(ctx)
-	defer cancelCapture()
-	result = r.capture(captureCtx, cancelCapture, video, audio, result)
-	cancelCapture()
+	result = r.capture(ctx, video, audio, result)
 
 	if closeErr := errors.Join(videoFile.Close(), audioFile.Close()); closeErr != nil {
 		filesClosed = true
@@ -126,12 +140,21 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 		return result
 	}
 	filesClosed = true
-	if !video.haveLastSeq || !audio.haveLastSeq {
+	if video.segmentsWritten == 0 || audio.segmentsWritten == 0 {
+		// Startup/session failures otherwise leave empty rec_*.bin files behind
+		// on every retry. Retain only tracks that contain complete media, which
+		// can still be useful when diagnosing a one-sided capture failure.
+		if video.segmentsWritten == 0 {
+			removeTempFile(r.app, r.cfg.Username, "video", videoPath)
+		}
+		if audio.segmentsWritten == 0 {
+			removeTempFile(r.app, r.cfg.Username, "audio", audioPath)
+		}
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf(
 			"no complete media pair recorded: video=%t audio=%t",
-			video.haveLastSeq,
-			audio.haveLastSeq,
+			video.segmentsWritten > 0,
+			audio.segmentsWritten > 0,
 		))
 		return result
 	}
@@ -150,70 +173,83 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 
 func (r *Recorder) capture(
 	ctx context.Context,
-	cancel context.CancelFunc,
 	video, audio *trackWorker,
 	result Result,
 ) Result {
-	type initialResult struct {
-		worker *trackWorker
-		media  *m3u8.MediaPlaylist
-		err    error
-	}
-	initial := make(chan initialResult, 2)
-	for _, worker := range []*trackWorker{video, audio} {
-		go func(worker *trackWorker) {
-			media, err := worker.fetchPlaylist(ctx)
-			initial <- initialResult{worker: worker, media: media, err: err}
-		}(worker)
-	}
-
-	playlists := make(map[string]*m3u8.MediaPlaylist, 2)
-	for range 2 {
-		fetched := <-initial
-		if fetched.err != nil && result.Err == nil {
-			if ctx.Err() == nil {
-				setRecordError(&result, fmt.Errorf("initial %s playlist: %w", fetched.worker.name, fetched.err))
-			}
-			cancel()
-		}
-		if fetched.media != nil {
-			playlists[fetched.worker.name] = fetched.media
-		}
-	}
-	if result.Err != nil || ctx.Err() != nil {
-		return result
-	}
-
-	videoStart, audioStart, offset, ok := chooseAlignedStart(
-		playlists["video"].Segments,
-		playlists["audio"].Segments,
-	)
-	if !ok {
-		setRecordError(&result, fmt.Errorf("initial playlists have no comparable program date times"))
-		return result
-	}
-	if offset > maxInitialAVOffset {
-		setRecordError(&result, fmt.Errorf(
-			"initial audio/video offset %s exceeds %s",
-			offset,
-			maxInitialAVOffset,
-		))
-		return result
-	}
-	r.app.Logger.Info("initial tracks aligned",
-		"username", r.cfg.Username,
-		"video_seq", playlists["video"].Segments[videoStart].SeqId,
-		"audio_seq", playlists["audio"].Segments[audioStart].SeqId,
-		"offset", offset,
-	)
-
-	events := make(chan trackEvent, 8)
-	go video.run(ctx, playlists["video"], videoStart, events, segmentPollInterval)
-	go audio.run(ctx, playlists["audio"], audioStart, events, segmentPollInterval)
-
 	progress := make(map[string]trackProgress, 2)
+	var recoveryDeadline time.Time
+	for {
+		videoMedia, audioMedia, videoStart, audioStart, offset, alignErr := r.fetchAlignedInitialPlaylists(ctx, video, audio)
+		var recoveryErr error
+		if alignErr != nil {
+			if ctx.Err() != nil {
+				return result
+			}
+			if r.refreshSource == nil || !isRequestFailure(alignErr) {
+				setRecordError(&result, alignErr)
+				return result
+			}
+			recoveryErr = alignErr
+		} else {
+			r.app.Logger.Info("initial tracks aligned",
+				"username", r.cfg.Username,
+				"video_seq", videoMedia.Segments[videoStart].SeqId,
+				"audio_seq", audioMedia.Segments[audioStart].SeqId,
+				"offset", offset,
+			)
+
+			videoBefore := video.segmentsWritten
+			audioBefore := audio.segmentsWritten
+			recoveryErr = r.captureGeneration(
+				ctx,
+				video,
+				audio,
+				videoMedia,
+				audioMedia,
+				videoStart,
+				audioStart,
+				progress,
+				&result,
+			)
+			if video.segmentsWritten > videoBefore && audio.segmentsWritten > audioBefore {
+				recoveryDeadline = time.Time{}
+			}
+			if recoveryErr == nil || ctx.Err() != nil || result.Status != StatusCompleted {
+				return result
+			}
+		}
+
+		if recoveryDeadline.IsZero() {
+			recoveryDeadline = time.Now().Add(sessionRecoveryTimeout)
+		}
+		offline, err := r.recoverStreamURLs(ctx, video, audio, recoveryErr, recoveryDeadline)
+		if err != nil {
+			setRecordError(&result, err)
+			return result
+		}
+		if offline {
+			return result
+		}
+	}
+}
+
+func (r *Recorder) captureGeneration(
+	ctx context.Context,
+	video, audio *trackWorker,
+	videoMedia, audioMedia *m3u8.MediaPlaylist,
+	videoStart, audioStart int,
+	progress map[string]trackProgress,
+	result *Result,
+) error {
+	generationCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	events := make(chan trackEvent, 8)
+	go video.run(generationCtx, videoMedia, videoStart, events, segmentPollInterval)
+	go audio.run(generationCtx, audioMedia, audioStart, events, segmentPollInterval)
+
 	active := 2
 	stopping := false
+	var recoveryErr error
 	for active > 0 {
 		event := <-events
 		if event.done {
@@ -221,15 +257,15 @@ func (r *Recorder) capture(
 			if event.err != nil &&
 				!errors.Is(event.err, context.Canceled) &&
 				!errors.Is(event.err, context.DeadlineExceeded) &&
-				result.Err == nil &&
 				!stopping {
-				setRecordError(&result, event.err)
+				if r.refreshSource != nil && isRequestFailure(event.err) {
+					recoveryErr = event.err
+				} else {
+					setRecordError(result, event.err)
+				}
 				cancel()
 				stopping = true
 			}
-			continue
-		}
-		if event.progress == nil {
 			continue
 		}
 		progress[event.progress.name] = *event.progress
@@ -256,10 +292,144 @@ func (r *Recorder) capture(
 			stopping = true
 		}
 	}
-	if ctx.Err() != nil && !stopping && result.Err == nil {
-		result.Status = StatusCompleted
+	return recoveryErr
+}
+
+func isRequestFailure(err error) bool {
+	var requestErr *requestError
+	return errors.As(err, &requestErr)
+}
+
+// recoverStreamURLs repeatedly obtains a fresh room token and consumes it once
+// to create new child-playlist session URLs. Media already written stays in the
+// same temporary tracks, and sequence IDs deduplicate overlap after recovery.
+func (r *Recorder) recoverStreamURLs(
+	ctx context.Context,
+	video, audio *trackWorker,
+	cause error,
+	deadline time.Time,
+) (offline bool, err error) {
+	recoveryCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	delay := sessionRecoveryInitialDelay
+	lastErr := cause
+	for {
+		r.app.Logger.Warn("refreshing HLS session without splitting output",
+			"username", r.cfg.Username,
+			"delay", delay,
+			"error", lastErr,
+		)
+		source, refreshErr := r.refreshSource(recoveryCtx)
+		if refreshErr == nil && source == "" {
+			r.app.Logger.Info("room no longer public during HLS recovery", "username", r.cfg.Username)
+			return true, nil
+		}
+		if refreshErr == nil {
+			videoURL, audioURL, selectErr := fetchAndSelectStreams(recoveryCtx, r.app, source, r.cfg)
+			switch {
+			case selectErr != nil:
+				lastErr = fmt.Errorf("refresh stream selection: %w", selectErr)
+			case audioURL == "":
+				lastErr = fmt.Errorf("refreshed stream changed from separate tracks to combined media")
+			default:
+				video.url = videoURL
+				audio.url = audioURL
+				r.app.Logger.Info("HLS session refreshed; continuing existing output",
+					"username", r.cfg.Username,
+					"video_last_sequence", video.lastSeq,
+					"audio_last_sequence", audio.lastSeq,
+				)
+				return false, nil
+			}
+		} else {
+			lastErr = fmt.Errorf("refresh room session: %w", refreshErr)
+		}
+
+		if err := waitFor(recoveryCtx, delay); err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, &requestError{err: fmt.Errorf(
+				"HLS session recovery made no media progress for %s: %w",
+				sessionRecoveryTimeout,
+				lastErr,
+			)}
+		}
+		delay = min(delay*2, sessionRecoveryMaxDelay)
 	}
-	return result
+}
+
+func (r *Recorder) fetchAlignedInitialPlaylists(
+	ctx context.Context,
+	video, audio *trackWorker,
+) (*m3u8.MediaPlaylist, *m3u8.MediaPlaylist, int, int, time.Duration, error) {
+	type initialResult struct {
+		worker *trackWorker
+		media  *m3u8.MediaPlaylist
+		err    error
+	}
+	alignmentCtx, cancel := context.WithTimeout(ctx, initialAlignmentTimeout)
+	defer cancel()
+
+	var lastAlignmentErr error
+	for {
+		initial := make(chan initialResult, 2)
+		for _, worker := range []*trackWorker{video, audio} {
+			go func(worker *trackWorker) {
+				media, err := worker.fetchPlaylist(alignmentCtx)
+				initial <- initialResult{worker: worker, media: media, err: err}
+			}(worker)
+		}
+
+		playlists := make(map[string]*m3u8.MediaPlaylist, 2)
+		for range 2 {
+			fetched := <-initial
+			if fetched.err != nil {
+				if ctx.Err() != nil {
+					return nil, nil, 0, 0, 0, ctx.Err()
+				}
+				if alignmentCtx.Err() != nil && lastAlignmentErr != nil {
+					return nil, nil, 0, 0, 0, &requestError{err: lastAlignmentErr}
+				}
+				return nil, nil, 0, 0, 0, fmt.Errorf("initial %s playlist: %w", fetched.worker.name, fetched.err)
+			}
+			playlists[fetched.worker.name] = fetched.media
+		}
+
+		videoStart, audioStart, offset, ok := chooseAlignedStart(
+			playlists["video"].Segments,
+			playlists["audio"].Segments,
+		)
+		if ok && offset <= maxInitialAVOffset {
+			return playlists["video"], playlists["audio"], videoStart, audioStart, offset, nil
+		}
+		if !ok {
+			lastAlignmentErr = fmt.Errorf("initial playlists have no comparable program date times")
+		} else {
+			lastAlignmentErr = fmt.Errorf(
+				"initial audio/video offset %s exceeds %s",
+				offset,
+				maxInitialAVOffset,
+			)
+		}
+		r.app.Logger.Debug("initial tracks not aligned; retrying playlists",
+			"username", r.cfg.Username,
+			"delay", initialAlignmentRetryInterval,
+			"error", lastAlignmentErr,
+		)
+
+		timer := time.NewTimer(initialAlignmentRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, nil, 0, 0, 0, ctx.Err()
+		case <-alignmentCtx.Done():
+			timer.Stop()
+			return nil, nil, 0, 0, 0, &requestError{err: lastAlignmentErr}
+		case <-timer.C:
+		}
+	}
 }
 
 func setRecordError(result *Result, err error) {

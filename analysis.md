@@ -287,8 +287,26 @@ Verified behavior in the current code:
 - For variants whose media playlist contains both audio and video, `ffmpeg`
   reads HLS directly and stream-copies it into the partial MKV.
 - Every track worker owns a lazily allocated reusable response buffer capped at
-  16 MiB. It downloads unseen full segments, errors on a sequence gap, and
-  appends only complete responses to its temporary fMP4 track.
+  16 MiB. It downloads unseen full segments and appends only complete responses
+  to its temporary fMP4 track. If the short CDN window advances past one or
+  more segments, it logs and counts the loss, then continues at the live edge
+  instead of splitting the recording.
+- Initial audio/video playlists are re-fetched briefly when their program-time
+  windows do not overlap yet. A session that remains inconsistent is reported
+  as a fast refresh failure rather than entering the slow recorder-error retry.
+- Temporary network, 408, 429, and 5xx failures are retried within the active
+  recording for up to 45 seconds (or six target durations). A/V drift is not
+  declared terminal until at least 60 seconds, so this retry window cannot be
+  preempted by the other track continuing normally.
+- Expired complete-segment URLs (401/403/404/410) are counted as lost media and
+  skipped while the collector continues with later complete segments.
+- When a media playlist or session becomes unusable, the recorder asks the
+  monitor for a newly signed room/master URL and resumes both tracks in the
+  same temporary files. Overlapping sequences are deduplicated. Refreshed init
+  objects are content-hashed so an identical init is not appended twice.
+- A recovery episode is limited to 90 seconds without new complete media on
+  both tracks. This prevents a room that still claims to be public but serves
+  unusable media from leaving a recorder stuck forever.
 - Finalization remuxes the two temporary tracks to a same-directory partial MKV,
   verifies video, audio, and positive duration with `ffprobe`, and atomically
   publishes the final path. Temporary tracks are removed only after success.
@@ -303,11 +321,13 @@ Verified behavior in the current code:
 1. **Encrypted and byte-range media are not implemented by the Go segment
    downloader.** The verified live streams were unencrypted standalone fMP4
    objects.
-2. **Session recovery occurs outside the recorder.** A request failure exits
-   the recording attempt so the monitor can probe the room again. The recorder
-   should not reuse the consumed master token itself.
-3. **Temporary files are intentionally retained on failed/invalid remuxes for
-   diagnosis.** They are removed after successful ffprobe validation and
+2. **Combined-stream session recovery remains ffmpeg-owned.** The in-process
+   session renewal described above applies to the normal separate audio/video
+   path. A rare combined audio/video variant is still ingested directly by
+   ffmpeg and an unexpected ffmpeg exit ends that recording attempt.
+3. **Temporary files containing complete media are intentionally retained on
+   failed/invalid remuxes for diagnosis.** Tracks with no complete segment are
+   removed, as are both tracks after successful ffprobe validation and
    publication. Their location follows the Unix `TMPDIR` environment.
 
 On the separate-track path, maximum file size is checked after complete
@@ -316,9 +336,11 @@ The threshold can therefore be exceeded by the final pair of segments, and MKV
 container overhead means the final output size need not exactly equal the
 captured fMP4 byte count.
 
-Only network errors, HTTP 408/429, and 5xx responses are retried once against
-the same media URL. Expired 403/404 segment URLs are not retried; the recorder
-returns to the monitor for a fresh room/session probe.
+Network errors, HTTP 408/429, and 5xx responses receive bounded in-session
+retries with capped backoff. Signed media-playlist failures trigger a new
+room-page/master exchange; the consumed master URL itself is never reused.
+Expired individual segments are skipped because they have already fallen out
+of the CDN window and cannot be recovered.
 
 Retry behavior is contextual: an offline room is checked every 15 seconds; a
 live recording is checked every 30 seconds; status faults while idle and
@@ -342,7 +364,8 @@ master process
   -> poll short LL-HLS windows
   -> download init objects and unseen complete .m4s fragments
   -> remux tracks to MKV
-  -> on loss/auth/session failure, return to a fresh room-page probe
+  -> on loss/auth/session failure, renew the session and continue the same file
+  -> finalize only on the configured limit, room end, shutdown, or unrecovered fault
 ```
 
 The original requirement's reference to downloading many `.ts` segments does

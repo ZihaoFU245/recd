@@ -72,6 +72,29 @@ func TestTrackWorkerWritesSequenceZeroAndReusesBodyBuffer(t *testing.T) {
 	}
 }
 
+func TestTrackWorkerDoesNotAppendUnchangedInitAfterSessionRefresh(t *testing.T) {
+	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return response(request, http.StatusOK, []byte("same-init")), nil
+	}))
+	var output bytes.Buffer
+	worker := &trackWorker{
+		app: app, username: "test", name: "video",
+		url: "https://segments.test/video.m3u8", writer: &output,
+	}
+	if err := worker.writeInitMap(context.Background(), &m3u8.Map{URI: "init.mp4?session=first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.writeInitMap(context.Background(), &m3u8.Map{URI: "init.mp4?session=second"}); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != "same-init" {
+		t.Fatalf("unchanged init was appended more than once: %q", output.String())
+	}
+	if worker.size != int64(len("same-init")) {
+		t.Fatalf("worker size = %d, want %d", worker.size, len("same-init"))
+	}
+}
+
 func TestTrackWorkerRejectsBodyOverLimit(t *testing.T) {
 	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		response := response(request, http.StatusOK, nil)
@@ -88,19 +111,70 @@ func TestTrackWorkerRejectsBodyOverLimit(t *testing.T) {
 	}
 }
 
-func TestTrackWorkerDetectsSequenceGap(t *testing.T) {
-	app := testApp(nil)
+func TestDownloadWithRetryRecoversTransientFailure(t *testing.T) {
+	requests := 0
+	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requests++
+		if requests == 1 {
+			return response(request, http.StatusServiceUnavailable, nil), nil
+		}
+		return response(request, http.StatusOK, []byte("recovered")), nil
+	}))
+	worker := &trackWorker{app: app, username: "test", name: "video"}
+	body, err := worker.downloadWithRetry(context.Background(), "video segment", "https://segments.test/1.m4s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 2 || string(body) != "recovered" {
+		t.Fatalf("retry result = requests:%d body:%q", requests, body)
+	}
+}
+
+func TestTrackWorkerContinuesAfterSequenceGap(t *testing.T) {
+	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return response(request, http.StatusOK, []byte("segment")), nil
+	}))
+	var output bytes.Buffer
 	worker := &trackWorker{
-		app: app, name: "video",
+		app: app, name: "video", username: "test",
+		url: "https://segments.test/video.m3u8", writer: &output,
 		haveLastSeq: true, lastSeq: 3,
 	}
 	err := worker.processSegments(context.Background(), []*m3u8.MediaSegment{{SeqId: 5, URI: "5.m4s"}})
-	if err == nil || !strings.Contains(err.Error(), "missed segment") {
-		t.Fatalf("sequence gap error = %v", err)
+	if err != nil {
+		t.Fatalf("sequence gap stopped capture: %v", err)
 	}
-	var requestErr *requestError
-	if !errors.As(err, &requestErr) {
-		t.Fatalf("sequence gap is not a request error: %v", err)
+	if worker.lastSeq != 5 || worker.missedSegments != 1 || output.String() != "segment" {
+		t.Fatalf("sequence gap state = last:%d missed:%d output:%q", worker.lastSeq, worker.missedSegments, output.String())
+	}
+}
+
+func TestTrackWorkerSkipsExpiredSegmentAndWritesFollowingMedia(t *testing.T) {
+	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/5.m4s" {
+			return response(request, http.StatusGone, nil), nil
+		}
+		return response(request, http.StatusOK, []byte(request.URL.Path)), nil
+	}))
+	var output bytes.Buffer
+	worker := &trackWorker{
+		app: app, name: "video", username: "test",
+		url: "https://segments.test/video.m3u8", writer: &output,
+	}
+	base := time.Now().UTC()
+	err := worker.processSegments(context.Background(), []*m3u8.MediaSegment{
+		{SeqId: 5, URI: "5.m4s", Duration: 1.6, ProgramDateTime: base},
+		{SeqId: 6, URI: "6.m4s", Duration: 1.6, ProgramDateTime: base.Add(1600 * time.Millisecond)},
+	})
+	if err != nil {
+		t.Fatalf("expired segment stopped capture: %v", err)
+	}
+	if worker.lastSeq != 6 || worker.missedSegments != 1 || worker.segmentsWritten != 1 {
+		t.Fatalf("expired segment state = last:%d missed:%d written:%d",
+			worker.lastSeq, worker.missedSegments, worker.segmentsWritten)
+	}
+	if output.String() != "/6.m4s" {
+		t.Fatalf("recorded body = %q, want only following segment", output.String())
 	}
 }
 
@@ -154,19 +228,168 @@ func TestChooseAlignedStartUsesClosestProgramTimes(t *testing.T) {
 	}
 }
 
+func TestFetchAlignedInitialPlaylistsRetriesTransientMisalignment(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	var mu sync.Mutex
+	requests := map[string]int{}
+	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		mu.Lock()
+		requests[request.URL.Path]++
+		attempt := requests[request.URL.Path]
+		mu.Unlock()
+
+		var at time.Time
+		switch request.URL.Path {
+		case "/video.m3u8":
+			at = base
+			if attempt > 1 {
+				at = base.Add(5 * time.Second)
+			}
+		case "/audio.m3u8":
+			at = base.Add(4 * time.Second)
+			if attempt > 1 {
+				at = base.Add(5100 * time.Millisecond)
+			}
+		default:
+			return response(request, http.StatusNotFound, nil), nil
+		}
+		return response(request, http.StatusOK, []byte(mediaPlaylist(
+			uint64(attempt),
+			"init.mp4",
+			[]timedSegment{{uri: "segment.m4s", at: at}},
+		))), nil
+	}))
+	recorder := New(app, config.ChannelConfig{Username: "test"}, "")
+	video := &trackWorker{
+		app: app, username: "test", name: "video",
+		url: "https://segments.test/video.m3u8",
+	}
+	audio := &trackWorker{
+		app: app, username: "test", name: "audio",
+		url: "https://segments.test/audio.m3u8",
+	}
+
+	videoMedia, audioMedia, videoStart, audioStart, offset, err := recorder.fetchAlignedInitialPlaylists(
+		context.Background(), video, audio,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if videoMedia.Segments[videoStart].SeqId != 2 || audioMedia.Segments[audioStart].SeqId != 2 {
+		t.Fatalf("alignment did not use refreshed playlists: video=%d audio=%d",
+			videoMedia.Segments[videoStart].SeqId,
+			audioMedia.Segments[audioStart].SeqId,
+		)
+	}
+	if offset != 100*time.Millisecond {
+		t.Fatalf("refreshed alignment offset = %s, want 100ms", offset)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests["/video.m3u8"] != 2 || requests["/audio.m3u8"] != 2 {
+		t.Fatalf("playlist requests = %#v, want two per track", requests)
+	}
+}
+
 func TestTrackDriftUsesWindowBasedLimit(t *testing.T) {
 	base := time.Now()
 	progress := map[string]trackProgress{
-		"video": {name: "video", mediaEnd: base.Add(11 * time.Second), targetDuration: 2},
+		"video": {name: "video", mediaEnd: base.Add(61 * time.Second), targetDuration: 2},
 		"audio": {name: "audio", mediaEnd: base, targetDuration: 2},
 	}
 	drift, limit, exceeded := trackDrift(progress)
-	if drift != 11*time.Second || limit != 10*time.Second || !exceeded {
+	if drift != 61*time.Second || limit != minStallWindow || !exceeded {
 		t.Fatalf("drift=%s limit=%s exceeded=%t", drift, limit, exceeded)
 	}
-	progress["video"] = trackProgress{name: "video", mediaEnd: base.Add(9 * time.Second), targetDuration: 4}
-	if _, limit, exceeded := trackDrift(progress); limit != 12*time.Second || exceeded {
+	progress["video"] = trackProgress{name: "video", mediaEnd: base.Add(59 * time.Second), targetDuration: 30}
+	if _, limit, exceeded := trackDrift(progress); limit != 90*time.Second || exceeded {
 		t.Fatalf("target-derived limit=%s exceeded=%t", limit, exceeded)
+	}
+}
+
+func TestCaptureRefreshesExpiredSessionWithoutResettingTracks(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	var mu sync.Mutex
+	playlistRequests := map[string]int{}
+	newSegments := map[string]bool{}
+	var cancel context.CancelFunc
+	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch request.URL.Path {
+		case "/video-old.m3u8", "/audio-old.m3u8":
+			playlistRequests[request.URL.Path]++
+			if playlistRequests[request.URL.Path] > 1 {
+				return response(request, http.StatusForbidden, nil), nil
+			}
+			kind := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/"), "-old.m3u8")
+			return response(request, http.StatusOK, []byte(mediaPlaylist(
+				0,
+				kind+"-old-init.mp4",
+				[]timedSegment{{uri: kind + "-old-0.m4s", at: base}},
+			))), nil
+		case "/master-new.m3u8":
+			body := strings.NewReplacer(
+				"audio.m3u8", "audio-new.m3u8",
+				"video.m3u8", "video-new.m3u8",
+			).Replace(masterPlaylist())
+			return response(request, http.StatusOK, []byte(body)), nil
+		case "/video-new.m3u8", "/audio-new.m3u8":
+			kind := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/"), "-new.m3u8")
+			return response(request, http.StatusOK, []byte(mediaPlaylist(
+				1,
+				kind+"-new-init.mp4",
+				[]timedSegment{{uri: kind + "-new-1.m4s", at: base.Add(1600 * time.Millisecond)}},
+			))), nil
+		default:
+			if strings.HasSuffix(request.URL.Path, ".mp4") || strings.HasSuffix(request.URL.Path, ".m4s") {
+				if strings.Contains(request.URL.Path, "-new-1.m4s") {
+					newSegments[request.URL.Path] = true
+					if len(newSegments) == 2 && cancel != nil {
+						cancel()
+					}
+				}
+				return response(request, http.StatusOK, []byte(request.URL.Path+"|")), nil
+			}
+			return response(request, http.StatusNotFound, nil), nil
+		}
+	}))
+
+	var videoOutput, audioOutput bytes.Buffer
+	video := &trackWorker{
+		app: app, username: "recover", name: "video",
+		url: "https://segments.test/video-old.m3u8", writer: &videoOutput,
+	}
+	audio := &trackWorker{
+		app: app, username: "recover", name: "audio",
+		url: "https://segments.test/audio-old.m3u8", writer: &audioOutput,
+	}
+	refreshes := 0
+	recorder := New(app, config.ChannelConfig{Username: "recover", Resolution: 540}, "").
+		WithSourceRefresher(func(context.Context) (string, error) {
+			refreshes++
+			return "https://segments.test/master-new.m3u8", nil
+		})
+
+	runCtx, runCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cancel = runCancel
+	defer runCancel()
+	result := recorder.capture(runCtx, video, audio, Result{Status: StatusCompleted})
+	if result.Status != StatusCompleted || result.Err != nil {
+		t.Fatalf("capture result = %+v", result)
+	}
+	if refreshes != 1 {
+		t.Fatalf("session refreshes = %d, want 1", refreshes)
+	}
+	if video.segmentsWritten != 2 || audio.segmentsWritten != 2 {
+		t.Fatalf("written segments after refresh = video:%d audio:%d",
+			video.segmentsWritten, audio.segmentsWritten)
+	}
+	if !strings.Contains(videoOutput.String(), "video-old-0.m4s") ||
+		!strings.Contains(videoOutput.String(), "video-new-1.m4s") ||
+		!strings.Contains(audioOutput.String(), "audio-old-0.m4s") ||
+		!strings.Contains(audioOutput.String(), "audio-new-1.m4s") {
+		t.Fatalf("refreshed output missing media: video=%q audio=%q", videoOutput.String(), audioOutput.String())
 	}
 }
 
@@ -250,6 +473,43 @@ func TestRecorderFetchesInitialTracksConcurrentlyAndUsesTMPDIR(t *testing.T) {
 	}
 	if _, err := os.Stat(result.Path); err != nil {
 		t.Fatalf("final output missing: %v", err)
+	}
+}
+
+func TestRecorderRemovesTracksWithoutCompleteMediaAfterStartupFailure(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		switch request.URL.Path {
+		case "/master.m3u8":
+			return response(request, http.StatusOK, []byte(masterPlaylist())), nil
+		case "/video.m3u8":
+			return response(request, http.StatusOK, []byte(mediaPlaylist(
+				0,
+				"vinit.mp4",
+				[]timedSegment{{uri: "v0.m4s", at: base}},
+			))), nil
+		case "/audio.m3u8":
+			return response(request, http.StatusGone, nil), nil
+		default:
+			return response(request, http.StatusNotFound, nil), nil
+		}
+	}))
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+	result := New(app, config.ChannelConfig{
+		Username: "expired",
+		Pattern:  filepath.Join(t.TempDir(), "{{.Username}}"),
+	}, "https://segments.test/master.m3u8").Run(context.Background())
+
+	if result.Status != StatusError || !result.FastRetry || !strings.Contains(result.Err.Error(), "HTTP 410") {
+		t.Fatalf("startup failure result = %+v", result)
+	}
+	files, err := filepath.Glob(filepath.Join(tempDir, "rec_*.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("startup failure left temporary tracks: %v", files)
 	}
 }
 
