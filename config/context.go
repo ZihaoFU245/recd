@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -10,6 +11,11 @@ import (
 )
 
 const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+
+const (
+	http2SendPingTimeout = 10 * time.Second
+	http2PingTimeout     = 5 * time.Second
+)
 
 type AppContext struct {
 	Resty   *resty.Client
@@ -22,9 +28,17 @@ type AppContext struct {
 }
 
 func NewAppContext(logger *slog.Logger, headers map[string]string, enableHTTP3 bool) *AppContext {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Detect a silently dead HTTP/2 connection instead of repeatedly assigning
+	// new requests to it until each request reaches its own deadline.
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: http2SendPingTimeout,
+		PingTimeout:     http2PingTimeout,
+	}
 	client := resty.New().
 		SetHeader("User-Agent", DefaultUserAgent).
-		SetTimeout(10 * time.Second)
+		SetTimeout(10 * time.Second).
+		SetTransport(transport)
 	var http3Transport *http3.Transport
 	if enableHTTP3 {
 		http3Transport = &http3.Transport{}
@@ -41,9 +55,16 @@ func NewAppContext(logger *slog.Logger, headers map[string]string, enableHTTP3 b
 	}
 }
 
+// CloseIdleConnections retires pooled connections without interrupting
+// requests that are currently transferring data.
+func (c *AppContext) CloseIdleConnections() {
+	c.Resty.GetClient().CloseIdleConnections()
+}
+
 // Close releases resources owned by the configured HTTP transport.
 func (c *AppContext) Close() error {
 	c.closeOnce.Do(func() {
+		c.CloseIdleConnections()
 		if c.http3Transport != nil {
 			c.closeErr = c.http3Transport.Close()
 		}

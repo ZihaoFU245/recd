@@ -23,6 +23,20 @@ func (m *Monitor) checkStreamStatus(parent context.Context, username string) (bo
 	url := fmt.Sprintf("https://chaturbate.com/%s/", username)
 	resp, err := m.ctx.Resty.R().SetContext(reqCtx).Get(url)
 	if err != nil {
+		// A canceled HTTP/2 stream can leave an otherwise undetectably dead
+		// pooled connection available to every later room probe. Retire idle
+		// connections after request failures so the scheduled retry dials a
+		// fresh connection. Active HLS transfers are not interrupted.
+		if parent.Err() == nil {
+			m.ctx.CloseIdleConnections()
+		}
+		if reqCtx.Err() == context.DeadlineExceeded {
+			return false, "", fmt.Errorf(
+				"fetch room page timed out after %s: %w",
+				statusRequestTimeout,
+				reqCtx.Err(),
+			)
+		}
 		return false, "", fmt.Errorf("fetch room page: %w", err)
 	}
 	m.ctx.Logger.Debug("room page fetched",
@@ -36,6 +50,15 @@ func (m *Monitor) checkStreamStatus(parent context.Context, username string) (bo
 
 	dossier, err := parseRoomDossier(resp.String())
 	if err != nil {
+		// Password-protected rooms redirect anonymous requests through
+		// /roomlogin/{username}/ to the sign-in page. Resty follows those
+		// redirects, so the final response is HTTP 200 HTML without a dossier.
+		// That is a valid inaccessible/offline state, not a malformed room page.
+		if raw := resp.RawResponse; raw != nil && raw.Request != nil && raw.Request.URL != nil &&
+			isRestrictedRoomURL(raw.Request.URL.Path, raw.Request.URL.Query().Get("next"), username) {
+			m.ctx.Logger.Debug("room requires authentication", "username", username)
+			return false, "", nil
+		}
 		return false, "", err
 	}
 	m.ctx.Logger.Debug("room dossier parsed",
@@ -56,6 +79,12 @@ func (m *Monitor) checkStreamStatus(parent context.Context, username string) (bo
 		return false, "", nil
 	}
 	return true, dossier.HlsSource, nil
+}
+
+func isRestrictedRoomURL(path, next, username string) bool {
+	roomLoginPath := "/roomlogin/" + username + "/"
+	return strings.EqualFold(path, roomLoginPath) ||
+		(path == "/auth/login/" && strings.EqualFold(next, roomLoginPath))
 }
 
 func parseRoomDossier(body string) (config.RoomDossier, error) {

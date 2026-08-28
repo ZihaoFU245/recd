@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"net/http"
 	"os"
 	"testing"
 
@@ -45,6 +46,19 @@ func TestAppContext_NilHeaders(t *testing.T) {
 	}
 	if got := ctx.Resty.Header.Get("User-Agent"); got != DefaultUserAgent {
 		t.Errorf("expected default User-Agent, got %q", got)
+	}
+	transport, ok := ctx.Resty.GetClient().Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected standard HTTP transport, got %T", ctx.Resty.GetClient().Transport)
+	}
+	if transport.HTTP2 == nil {
+		t.Fatal("expected HTTP/2 health checks to be configured")
+	}
+	if transport.HTTP2.SendPingTimeout != http2SendPingTimeout {
+		t.Errorf("HTTP/2 ping interval = %s, want %s", transport.HTTP2.SendPingTimeout, http2SendPingTimeout)
+	}
+	if transport.HTTP2.PingTimeout != http2PingTimeout {
+		t.Errorf("HTTP/2 ping timeout = %s, want %s", transport.HTTP2.PingTimeout, http2PingTimeout)
 	}
 }
 

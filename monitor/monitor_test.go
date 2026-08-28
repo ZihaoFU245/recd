@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,21 @@ import (
 	"recd/config"
 	"recd/recorder"
 )
+
+type closingRoundTripper struct {
+	closed chan struct{}
+}
+
+func (t *closingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func (t *closingRoundTripper) CloseIdleConnections() {
+	select {
+	case t.closed <- struct{}{}:
+	default:
+	}
+}
 
 func testContext() *config.AppContext {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -46,6 +62,24 @@ func TestMonitorStopCancelsStreamStatusCheck(t *testing.T) {
 	case <-mon.Done():
 	case <-time.After(time.Second):
 		t.Fatal("monitor Run() did not return after Stop() canceled stream check")
+	}
+}
+
+func TestCheckStreamStatusRetiresConnectionsAfterRequestFailure(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := config.NewAppContext(logger, nil, false)
+	transport := &closingRoundTripper{closed: make(chan struct{}, 1)}
+	ctx.Resty.SetTransport(transport)
+	mon := New(ctx, []config.ChannelConfig{{Username: "slow_user"}})
+
+	_, _, err := mon.checkStreamStatus(context.Background(), "slow_user")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("checkStreamStatus() error = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-transport.closed:
+	case <-time.After(time.Second):
+		t.Fatal("timed-out status request did not retire idle connections")
 	}
 }
 
@@ -304,6 +338,48 @@ func TestCheckStreamStatusDropsHLSURLForNonPublicRoom(t *testing.T) {
 	}
 	if online || hlsSource != "" {
 		t.Fatalf("unexpected status: online=%v hls=%q", online, hlsSource)
+	}
+}
+
+func TestCheckStreamStatusTreatsRoomLoginRedirectAsOffline(t *testing.T) {
+	ctx := testContext()
+	ctx.Resty.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp := response(req, http.StatusOK, "text/html", []byte("login page without dossier"))
+		switch req.URL.Path {
+		case "/restricted_user/":
+			resp.StatusCode = http.StatusFound
+			resp.Status = "302 Found"
+			resp.Header.Set("Location", "/roomlogin/restricted_user/")
+		case "/roomlogin/restricted_user/":
+			resp.StatusCode = http.StatusFound
+			resp.Status = "302 Found"
+			resp.Header.Set("Location", "/auth/login/?next=/roomlogin/restricted_user/")
+		}
+		return resp, nil
+	}))
+	mon := New(ctx, []config.ChannelConfig{{Username: "restricted_user"}})
+
+	online, hlsSource, err := mon.checkStreamStatus(mon.runCtx, "restricted_user")
+	if err != nil {
+		t.Fatalf("checkStreamStatus() error: %v", err)
+	}
+	if online || hlsSource != "" {
+		t.Fatalf("unexpected status: online=%v hls=%q", online, hlsSource)
+	}
+}
+
+func TestCheckStreamStatusRejectsUnrelatedLoginPage(t *testing.T) {
+	ctx := testContext()
+	ctx.Resty.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		req.URL.Path = "/auth/login/"
+		req.URL.RawQuery = "next=/accounts/profile/"
+		return response(req, http.StatusOK, "text/html", []byte("login page without dossier")), nil
+	}))
+	mon := New(ctx, []config.ChannelConfig{{Username: "requested_user"}})
+
+	_, _, err := mon.checkStreamStatus(mon.runCtx, "requested_user")
+	if err == nil || !strings.Contains(err.Error(), "initialRoomDossier assignment not found") {
+		t.Fatalf("checkStreamStatus() error = %v", err)
 	}
 }
 
