@@ -16,6 +16,9 @@ const (
 	liveCheckInterval    = 30 * time.Second
 	offlineCheckInterval = 15 * time.Second
 	statusRetryInterval  = 5 * time.Second
+	roomRequestInterval  = 500 * time.Millisecond
+	initial403Cooldown   = 30 * time.Second
+	max403Cooldown       = 5 * time.Minute
 	initialRetryDelay    = time.Second
 	maxRetryDelay        = 15 * time.Second
 	slowRetryDelay       = 30 * time.Second
@@ -51,6 +54,14 @@ type Monitor struct {
 	nextCheck   map[string]time.Time
 	failures    map[string]int
 	nextSession uint64
+
+	// Room-page probes share one origin and one cookie jar. Pace them across
+	// channels and pause the origin after a 403 instead of turning a temporary
+	// anti-bot/rate-limit response into a synchronized retry storm.
+	roomRequestMu   sync.Mutex
+	nextRoomRequest time.Time
+	room403Until    time.Time
+	room403Failures int
 
 	resultCh chan recordingResult
 	statusCh chan streamStatus
@@ -230,18 +241,7 @@ func (m *Monitor) startRecorderLocked(username, hlsSource string) {
 	m.nextSession++
 	session := m.nextSession
 	runCtx, cancel := context.WithCancel(m.runCtx)
-	worker := recorder.New(m.ctx, cfg, hlsSource).WithSourceRefresher(
-		func(ctx context.Context) (string, error) {
-			online, source, err := m.checkStreamStatus(ctx, username)
-			if err != nil {
-				return "", err
-			}
-			if !online {
-				return "", nil
-			}
-			return source, nil
-		},
-	)
+	worker := recorder.New(m.ctx, cfg, hlsSource)
 	m.recorders[username] = runningRecorder{session: session, cancel: cancel}
 	m.wg.Add(1)
 	go func() {

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -111,78 +112,72 @@ func TestTrackWorkerRejectsBodyOverLimit(t *testing.T) {
 	}
 }
 
-func TestDownloadWithRetryRecoversTransientFailure(t *testing.T) {
-	requests := 0
-	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		requests++
-		if requests == 1 {
-			return response(request, http.StatusServiceUnavailable, nil), nil
-		}
-		return response(request, http.StatusOK, []byte("recovered")), nil
-	}))
-	worker := &trackWorker{app: app, username: "test", name: "video"}
-	body, err := worker.downloadWithRetry(context.Background(), "video segment", "https://segments.test/1.m4s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if requests != 2 || string(body) != "recovered" {
-		t.Fatalf("retry result = requests:%d body:%q", requests, body)
+func TestTrackWorkerStopsBeforeBrokenMedia(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		segments []*m3u8.MediaSegment
+		status   int
+		body     []byte
+		want     string
+		written  uint64
+	}{
+		{"discontinuity", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s", Discontinuity: true}}, 200, []byte("media"), "discontinuity", 0},
+		{"expired", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s"}, {SeqId: 5, URI: "5.m4s"}}, 410, nil, "HTTP 410", 0},
+		{"transient", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s"}}, 503, nil, "HTTP 503", 0},
+		{"empty", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s"}}, 200, nil, "empty response body", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				requests++
+				return response(request, tc.status, tc.body), nil
+			}))
+			var output bytes.Buffer
+			worker := &trackWorker{
+				app: app, name: "video", username: "test",
+				url: "https://segments.test/video.m3u8", writer: &output,
+				haveLastSeq: true, lastSeq: 3,
+			}
+			err := worker.processSegments(context.Background(), tc.segments)
+			var requestErr *requestError
+			if !errors.As(err, &requestErr) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("capture error = %v, want %q", err, tc.want)
+			}
+			if worker.lastSeq != 3+tc.written || worker.segmentsWritten != tc.written || output.Len() != int(tc.written)*len(tc.body) {
+				t.Fatalf("broken media appended: last=%d written=%d output=%q", worker.lastSeq, worker.segmentsWritten, output.String())
+			}
+			maxRequests := 1
+			if tc.name == "transient" || tc.name == "empty" {
+				maxRequests = 3
+			}
+			if requests > maxRequests {
+				t.Fatalf("continued after failure: %d requests", requests)
+			}
+		})
 	}
 }
 
-func TestTrackWorkerContinuesAfterSequenceGap(t *testing.T) {
+func TestTrackWorkerRejectsChangedInit(t *testing.T) {
 	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		return response(request, http.StatusOK, []byte("segment")), nil
-	}))
-	var output bytes.Buffer
-	worker := &trackWorker{
-		app: app, name: "video", username: "test",
-		url: "https://segments.test/video.m3u8", writer: &output,
-		haveLastSeq: true, lastSeq: 3,
-	}
-	err := worker.processSegments(context.Background(), []*m3u8.MediaSegment{{SeqId: 5, URI: "5.m4s"}})
-	if err != nil {
-		t.Fatalf("sequence gap stopped capture: %v", err)
-	}
-	if worker.lastSeq != 5 || worker.missedSegments != 1 || output.String() != "segment" {
-		t.Fatalf("sequence gap state = last:%d missed:%d output:%q", worker.lastSeq, worker.missedSegments, output.String())
-	}
-}
-
-func TestTrackWorkerSkipsExpiredSegmentAndWritesFollowingMedia(t *testing.T) {
-	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Path == "/5.m4s" {
-			return response(request, http.StatusGone, nil), nil
-		}
 		return response(request, http.StatusOK, []byte(request.URL.Path)), nil
 	}))
 	var output bytes.Buffer
-	worker := &trackWorker{
-		app: app, name: "video", username: "test",
-		url: "https://segments.test/video.m3u8", writer: &output,
+	worker := &trackWorker{app: app, name: "video", url: "https://segments.test/video.m3u8", writer: &output}
+	if err := worker.writeInitMap(context.Background(), &m3u8.Map{URI: "first.mp4"}); err != nil {
+		t.Fatal(err)
 	}
-	base := time.Now().UTC()
-	err := worker.processSegments(context.Background(), []*m3u8.MediaSegment{
-		{SeqId: 5, URI: "5.m4s", Duration: 1.6, ProgramDateTime: base},
-		{SeqId: 6, URI: "6.m4s", Duration: 1.6, ProgramDateTime: base.Add(1600 * time.Millisecond)},
-	})
-	if err != nil {
-		t.Fatalf("expired segment stopped capture: %v", err)
-	}
-	if worker.lastSeq != 6 || worker.missedSegments != 1 || worker.segmentsWritten != 1 {
-		t.Fatalf("expired segment state = last:%d missed:%d written:%d",
-			worker.lastSeq, worker.missedSegments, worker.segmentsWritten)
-	}
-	if output.String() != "/6.m4s" {
-		t.Fatalf("recorded body = %q, want only following segment", output.String())
+	err := worker.writeInitMap(context.Background(), &m3u8.Map{URI: "changed.mp4"})
+	if err == nil || !strings.Contains(err.Error(), "initialization segment changed") || output.String() != "/first.mp4" {
+		t.Fatalf("changed init: error=%v output=%q", err, output.String())
 	}
 }
 
 func TestTrackWorkerDetectsSequenceResetInDecodedPlaylist(t *testing.T) {
+	base := time.Now().UTC()
 	decoded, listType, err := m3u8.DecodeFrom(strings.NewReader(mediaPlaylist(
 		3,
 		"init.mp4",
-		[]timedSegment{{uri: "seg3.m4s", at: time.Now().UTC()}},
+		[]timedSegment{{uri: "seg3.m4s", at: base}},
 	)), true)
 	if err != nil {
 		t.Fatal(err)
@@ -200,6 +195,7 @@ func TestTrackWorkerDetectsSequenceResetInDecodedPlaylist(t *testing.T) {
 		name:        "video",
 		haveLastSeq: true,
 		lastSeq:     100,
+		mediaEnd:    base,
 	}
 	err = worker.processSegments(context.Background(), media.Segments)
 	if err == nil || !strings.Contains(err.Error(), "moved backwards") {
@@ -307,89 +303,62 @@ func TestTrackDriftUsesWindowBasedLimit(t *testing.T) {
 	}
 }
 
-func TestCaptureRefreshesExpiredSessionWithoutResettingTracks(t *testing.T) {
-	base := time.Now().UTC().Truncate(time.Second)
-	var mu sync.Mutex
-	playlistRequests := map[string]int{}
-	newSegments := map[string]bool{}
-	var cancel context.CancelFunc
-	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch request.URL.Path {
-		case "/video-old.m3u8", "/audio-old.m3u8":
-			playlistRequests[request.URL.Path]++
-			if playlistRequests[request.URL.Path] > 1 {
-				return response(request, http.StatusForbidden, nil), nil
-			}
-			kind := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/"), "-old.m3u8")
-			return response(request, http.StatusOK, []byte(mediaPlaylist(
-				0,
-				kind+"-old-init.mp4",
-				[]timedSegment{{uri: kind + "-old-0.m4s", at: base}},
-			))), nil
-		case "/master-new.m3u8":
-			body := strings.NewReplacer(
-				"audio.m3u8", "audio-new.m3u8",
-				"video.m3u8", "video-new.m3u8",
-			).Replace(masterPlaylist())
-			return response(request, http.StatusOK, []byte(body)), nil
-		case "/video-new.m3u8", "/audio-new.m3u8":
-			kind := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/"), "-new.m3u8")
-			return response(request, http.StatusOK, []byte(mediaPlaylist(
-				1,
-				kind+"-new-init.mp4",
-				[]timedSegment{{uri: kind + "-new-1.m4s", at: base.Add(1600 * time.Millisecond)}},
-			))), nil
-		default:
-			if strings.HasSuffix(request.URL.Path, ".mp4") || strings.HasSuffix(request.URL.Path, ".m4s") {
-				if strings.Contains(request.URL.Path, "-new-1.m4s") {
-					newSegments[request.URL.Path] = true
-					if len(newSegments) == 2 && cancel != nil {
-						cancel()
+func TestRecorderPreservesMediaAfterCaptureFailure(t *testing.T) {
+	for _, failure := range []string{"forbidden", "timeout"} {
+		t.Run(failure, func(t *testing.T) {
+			base := time.Now().UTC().Truncate(time.Second)
+			var mu sync.Mutex
+			requests := map[string]int{}
+			app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				path := request.URL.Path
+				requests[path]++
+				switch path {
+				case "/master.m3u8":
+					return response(request, 200, []byte(masterPlaylist())), nil
+				case "/video.m3u8", "/audio.m3u8":
+					if requests[path] > 1 {
+						if failure == "timeout" {
+							return nil, context.DeadlineExceeded
+						}
+						return response(request, 403, nil), nil
+					}
+					kind := strings.TrimSuffix(path[1:], ".m3u8")
+					return response(request, 200, []byte(mediaPlaylist(0, kind+".mp4", []timedSegment{{uri: kind + ".m4s", at: base}}))), nil
+				default:
+					return response(request, 200, []byte(path)), nil
+				}
+			}))
+			tempDir := t.TempDir()
+			t.Setenv("TMPDIR", tempDir)
+			oldFinalizer := finalizeMediaFiles
+			t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
+			finalizeMediaFiles = func(_ *config.AppContext, _ string, video, audio, output string) error {
+				for _, path := range []string{video, audio} {
+					body, err := os.ReadFile(path)
+					if err != nil || !bytes.Contains(body, []byte(".m4s")) {
+						t.Fatalf("missing captured media: %q, %v", body, err)
 					}
 				}
-				return response(request, http.StatusOK, []byte(request.URL.Path+"|")), nil
+				return os.WriteFile(output, []byte("validated"), 0644)
 			}
-			return response(request, http.StatusNotFound, nil), nil
-		}
-	}))
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			result := New(app, config.ChannelConfig{Username: "broken", Pattern: filepath.Join(t.TempDir(), "{{.Username}}")}, "https://segments.test/master.m3u8").Run(ctx)
+			if result.Status != StatusError || !result.FastRetry || result.Err == nil {
+				t.Fatalf("capture result = %+v", result)
+			}
+			assertExists(t, result.Path)
+			if result.Filesize == 0 {
+				t.Fatal("captured media was not published")
+			}
+			files, err := filepath.Glob(filepath.Join(tempDir, "rec_*.bin"))
+			if err != nil || len(files) != 0 {
+				t.Fatalf("raw tracks after successful merge = %v, %v", files, err)
+			}
 
-	var videoOutput, audioOutput bytes.Buffer
-	video := &trackWorker{
-		app: app, username: "recover", name: "video",
-		url: "https://segments.test/video-old.m3u8", writer: &videoOutput,
-	}
-	audio := &trackWorker{
-		app: app, username: "recover", name: "audio",
-		url: "https://segments.test/audio-old.m3u8", writer: &audioOutput,
-	}
-	refreshes := 0
-	recorder := New(app, config.ChannelConfig{Username: "recover", Resolution: 540}, "").
-		WithSourceRefresher(func(context.Context) (string, error) {
-			refreshes++
-			return "https://segments.test/master-new.m3u8", nil
 		})
-
-	runCtx, runCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	cancel = runCancel
-	defer runCancel()
-	result := recorder.capture(runCtx, video, audio, Result{Status: StatusCompleted})
-	if result.Status != StatusCompleted || result.Err != nil {
-		t.Fatalf("capture result = %+v", result)
-	}
-	if refreshes != 1 {
-		t.Fatalf("session refreshes = %d, want 1", refreshes)
-	}
-	if video.segmentsWritten != 2 || audio.segmentsWritten != 2 {
-		t.Fatalf("written segments after refresh = video:%d audio:%d",
-			video.segmentsWritten, audio.segmentsWritten)
-	}
-	if !strings.Contains(videoOutput.String(), "video-old-0.m4s") ||
-		!strings.Contains(videoOutput.String(), "video-new-1.m4s") ||
-		!strings.Contains(audioOutput.String(), "audio-old-0.m4s") ||
-		!strings.Contains(audioOutput.String(), "audio-new-1.m4s") {
-		t.Fatalf("refreshed output missing media: video=%q audio=%q", videoOutput.String(), audioOutput.String())
 	}
 }
 
@@ -636,6 +605,58 @@ func TestFinalizeRecordingRetainsBinsOnValidationFailure(t *testing.T) {
 	assertMissing(t, output)
 }
 
+func TestRunFFmpegAndProbe(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s unavailable: %v", tool, err)
+		}
+	}
+	dir := t.TempDir()
+	video, audio := filepath.Join(dir, "video.mp4"), filepath.Join(dir, "audio.mp4")
+	for _, args := range [][]string{
+		{"-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10", "-t", "1", "-c:v", "mpeg4", video},
+		{"-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:a", "aac", audio},
+	} {
+		if output, err := exec.Command("ffmpeg", append([]string{"-hide_banner", "-loglevel", "error"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("generate media: %v: %s", err, output)
+		}
+	}
+	output := filepath.Join(dir, "output.mkv")
+	captureErr := errors.New("video media sequence gap: last=1725 next=1727")
+	result := Result{Status: StatusError, Err: captureErr, FastRetry: true, Path: output}
+	finalizeRecording(testApp(nil), "test", video, audio, output, &result)
+	if result.Status != StatusError || !errors.Is(result.Err, captureErr) || !result.FastRetry || result.Filesize == 0 {
+		t.Fatalf("finalize real media after capture failure: %+v", result)
+	}
+	if err := probeMediaFile(output); err != nil {
+		t.Fatal(err)
+	}
+	assertMissing(t, video)
+	assertMissing(t, audio)
+}
+
+func TestCombinedFailureDoesNotPublish(t *testing.T) {
+	binDir := t.TempDir()
+	writeExecutable(t, binDir, "ffmpeg", `#!/bin/sh
+for output_path in "$@"; do :; done
+printf 'broken-media' > "$output_path"
+exit 1
+`)
+	writeExecutable(t, binDir, "ffprobe", "#!/bin/sh\nexit 1\n")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir := t.TempDir()
+	path := filepath.Join(dir, "output.mkv")
+	r := New(testApp(nil), config.ChannelConfig{Username: "test"}, "")
+	result := r.recordCombinedStream(context.Background(), "https://segments.test/video.m3u8", path, time.Now(), Result{Path: path})
+	if result.Status != StatusError || result.Err == nil {
+		t.Fatalf("combined failure result = %+v", result)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("failed combined capture left output: %v, %v", files, err)
+	}
+}
+
 func TestNextOutputPathAddsSequence(t *testing.T) {
 	dir := t.TempDir()
 	pattern := filepath.Join(dir, "{{.Username}}")
@@ -731,4 +752,49 @@ func assertMissing(t *testing.T, path string) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("%s should not exist: %v", path, err)
 	}
+}
+
+func TestTrackWorkerRetriesIncompleteDownload(t *testing.T) {
+	attempts := 0
+	app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			res := response(request, 200, nil)
+			res.Body = io.NopCloser(&brokenBody{})
+			return res, nil
+		}
+		return response(request, 200, []byte("complete")), nil
+	}))
+	var output bytes.Buffer
+	worker := &trackWorker{app: app, name: "video", url: "https://segments.test/video.m3u8", writer: &output}
+	err := worker.processSegments(context.Background(), []*m3u8.MediaSegment{{SeqId: 1, URI: "1.m4s"}})
+	if err != nil || attempts != 2 || output.String() != "complete" || worker.segmentsWritten != 1 {
+		t.Fatalf("retry: err=%v attempts=%d output=%q segments=%d", err, attempts, output.String(), worker.segmentsWritten)
+	}
+}
+
+type brokenBody struct{}
+
+func (*brokenBody) Read(p []byte) (int, error) {
+	return copy(p, "partial"), io.ErrUnexpectedEOF
+}
+
+func TestCombinedFailurePublishesValidatedMedia(t *testing.T) {
+	binDir := t.TempDir()
+	writeExecutable(t, binDir, "ffmpeg", `#!/bin/sh
+for output_path in "$@"; do :; done
+printf 'complete-media' > "$output_path"
+exit 1
+`)
+	writeExecutable(t, binDir, "ffprobe", `#!/bin/sh
+printf '{"streams":[{"codec_type":"video"},{"codec_type":"audio"}],"format":{"duration":"1"}}'
+`)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	path := filepath.Join(t.TempDir(), "output.mkv")
+	r := New(testApp(nil), config.ChannelConfig{Username: "test"}, "")
+	result := r.recordCombinedStream(context.Background(), "https://segments.test/video.m3u8", path, time.Now(), Result{Path: path})
+	if result.Status != StatusError || result.Err == nil || result.Filesize == 0 {
+		t.Fatalf("combined recovery = %+v", result)
+	}
+	assertExists(t, path)
 }

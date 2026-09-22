@@ -20,36 +20,21 @@ const (
 	segmentPollInterval           = 300 * time.Millisecond
 	initialAlignmentRetryInterval = 300 * time.Millisecond
 	initialAlignmentTimeout       = 5 * time.Second
-	sessionRecoveryTimeout        = 90 * time.Second
-	sessionRecoveryInitialDelay   = time.Second
-	sessionRecoveryMaxDelay       = 5 * time.Second
 	maxInitialAVOffset            = time.Second
 	minStallWindow                = 60 * time.Second
 	maxOutputPathTries            = 10000
 )
 
-// SourceRefresher obtains a newly signed master playlist URL. An empty URL
-// with a nil error means the room is no longer public.
-type SourceRefresher func(context.Context) (string, error)
-
 // Recorder performs exactly one recording session. Its caller owns lifecycle,
 // cancellation, session identity, and result delivery.
 type Recorder struct {
-	app           *config.AppContext
-	cfg           config.ChannelConfig
-	hlsSource     string
-	refreshSource SourceRefresher
+	app       *config.AppContext
+	cfg       config.ChannelConfig
+	hlsSource string
 }
 
 func New(app *config.AppContext, cfg config.ChannelConfig, hlsSource string) *Recorder {
 	return &Recorder{app: app, cfg: cfg, hlsSource: hlsSource}
-}
-
-// WithSourceRefresher lets a long-running recorder renew an expired CDN
-// session without finalizing a short clip and starting a separate output.
-func (r *Recorder) WithSourceRefresher(refresh SourceRefresher) *Recorder {
-	r.refreshSource = refresh
-	return r
 }
 
 func (r *Recorder) Run(ctx context.Context) (result Result) {
@@ -160,7 +145,7 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 	}
 
 	finalizeRecording(r.app, r.cfg.Username, videoPath, audioPath, outputPath, &result)
-	r.app.Logger.Info("recording finalized",
+	r.app.Logger.Info("recording finished",
 		"username", r.cfg.Username,
 		"path", result.Path,
 		"size", result.Filesize,
@@ -176,93 +161,28 @@ func (r *Recorder) capture(
 	video, audio *trackWorker,
 	result Result,
 ) Result {
-	progress := make(map[string]trackProgress, 2)
-	var recoveryDeadline time.Time
-	for {
-		videoMedia, audioMedia, videoStart, audioStart, offset, alignErr := r.fetchAlignedInitialPlaylists(ctx, video, audio)
-		var recoveryErr error
-		if alignErr != nil {
-			if ctx.Err() != nil {
-				return result
-			}
-			if r.refreshSource == nil || !isRequestFailure(alignErr) {
-				setRecordError(&result, alignErr)
-				return result
-			}
-			recoveryErr = alignErr
-		} else {
-			r.app.Logger.Info("initial tracks aligned",
-				"username", r.cfg.Username,
-				"video_seq", videoMedia.Segments[videoStart].SeqId,
-				"audio_seq", audioMedia.Segments[audioStart].SeqId,
-				"offset", offset,
-			)
-
-			videoBefore := video.segmentsWritten
-			audioBefore := audio.segmentsWritten
-			recoveryErr = r.captureGeneration(
-				ctx,
-				video,
-				audio,
-				videoMedia,
-				audioMedia,
-				videoStart,
-				audioStart,
-				progress,
-				&result,
-			)
-			if video.segmentsWritten > videoBefore && audio.segmentsWritten > audioBefore {
-				recoveryDeadline = time.Time{}
-			}
-			if recoveryErr == nil || ctx.Err() != nil || result.Status != StatusCompleted {
-				return result
-			}
-		}
-
-		if recoveryDeadline.IsZero() {
-			recoveryDeadline = time.Now().Add(sessionRecoveryTimeout)
-		}
-		offline, err := r.recoverStreamURLs(ctx, video, audio, recoveryErr, recoveryDeadline)
-		if err != nil {
+	videoMedia, audioMedia, videoStart, audioStart, _, err := r.fetchAlignedInitialPlaylists(ctx, video, audio)
+	if err != nil {
+		if ctx.Err() == nil {
 			setRecordError(&result, err)
-			return result
 		}
-		if offline {
-			return result
-		}
+		return result
 	}
-}
-
-func (r *Recorder) captureGeneration(
-	ctx context.Context,
-	video, audio *trackWorker,
-	videoMedia, audioMedia *m3u8.MediaPlaylist,
-	videoStart, audioStart int,
-	progress map[string]trackProgress,
-	result *Result,
-) error {
-	generationCtx, cancel := context.WithCancel(ctx)
+	progress := make(map[string]trackProgress, 2)
+	captureCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	events := make(chan trackEvent, 8)
-	go video.run(generationCtx, videoMedia, videoStart, events, segmentPollInterval)
-	go audio.run(generationCtx, audioMedia, audioStart, events, segmentPollInterval)
+	go video.run(captureCtx, videoMedia, videoStart, events, segmentPollInterval)
+	go audio.run(captureCtx, audioMedia, audioStart, events, segmentPollInterval)
 
 	active := 2
 	stopping := false
-	var recoveryErr error
 	for active > 0 {
 		event := <-events
 		if event.done {
 			active--
-			if event.err != nil &&
-				!errors.Is(event.err, context.Canceled) &&
-				!errors.Is(event.err, context.DeadlineExceeded) &&
-				!stopping {
-				if r.refreshSource != nil && isRequestFailure(event.err) {
-					recoveryErr = event.err
-				} else {
-					setRecordError(result, event.err)
-				}
+			if event.err != nil && !stopping && ctx.Err() == nil {
+				setRecordError(&result, event.err)
 				cancel()
 				stopping = true
 			}
@@ -287,77 +207,13 @@ func (r *Recorder) captureGeneration(
 		}
 		if drift, limit, exceeded := trackDrift(progress); exceeded {
 			result.Status = StatusDesync
+			result.FastRetry = true
 			result.Err = fmt.Errorf("audio/video end-time drift %s exceeds %s", drift, limit)
 			cancel()
 			stopping = true
 		}
 	}
-	return recoveryErr
-}
-
-func isRequestFailure(err error) bool {
-	var requestErr *requestError
-	return errors.As(err, &requestErr)
-}
-
-// recoverStreamURLs repeatedly obtains a fresh room token and consumes it once
-// to create new child-playlist session URLs. Media already written stays in the
-// same temporary tracks, and sequence IDs deduplicate overlap after recovery.
-func (r *Recorder) recoverStreamURLs(
-	ctx context.Context,
-	video, audio *trackWorker,
-	cause error,
-	deadline time.Time,
-) (offline bool, err error) {
-	recoveryCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-
-	delay := sessionRecoveryInitialDelay
-	lastErr := cause
-	for {
-		r.app.Logger.Warn("refreshing HLS session without splitting output",
-			"username", r.cfg.Username,
-			"delay", delay,
-			"error", lastErr,
-		)
-		source, refreshErr := r.refreshSource(recoveryCtx)
-		if refreshErr == nil && source == "" {
-			r.app.Logger.Info("room no longer public during HLS recovery", "username", r.cfg.Username)
-			return true, nil
-		}
-		if refreshErr == nil {
-			videoURL, audioURL, selectErr := fetchAndSelectStreams(recoveryCtx, r.app, source, r.cfg)
-			switch {
-			case selectErr != nil:
-				lastErr = fmt.Errorf("refresh stream selection: %w", selectErr)
-			case audioURL == "":
-				lastErr = fmt.Errorf("refreshed stream changed from separate tracks to combined media")
-			default:
-				video.url = videoURL
-				audio.url = audioURL
-				r.app.Logger.Info("HLS session refreshed; continuing existing output",
-					"username", r.cfg.Username,
-					"video_last_sequence", video.lastSeq,
-					"audio_last_sequence", audio.lastSeq,
-				)
-				return false, nil
-			}
-		} else {
-			lastErr = fmt.Errorf("refresh room session: %w", refreshErr)
-		}
-
-		if err := waitFor(recoveryCtx, delay); err != nil {
-			if ctx.Err() != nil {
-				return false, ctx.Err()
-			}
-			return false, &requestError{err: fmt.Errorf(
-				"HLS session recovery made no media progress for %s: %w",
-				sessionRecoveryTimeout,
-				lastErr,
-			)}
-		}
-		delay = min(delay*2, sessionRecoveryMaxDelay)
-	}
+	return result
 }
 
 func (r *Recorder) fetchAlignedInitialPlaylists(

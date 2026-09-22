@@ -341,6 +341,104 @@ func TestCheckStreamStatusDropsHLSURLForNonPublicRoom(t *testing.T) {
 	}
 }
 
+func TestCheckStreamStatusSendsRoomNavigationHeaders(t *testing.T) {
+	ctx := testContext()
+	var got http.Header
+	ctx.Resty.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		got = req.Header.Clone()
+		return response(req, 200, "text/html", []byte(roomDossierHTML(config.RoomDossier{
+			RoomStatus:          "offline",
+			BroadcasterUsername: "header_user",
+		}))), nil
+	}))
+	mon := New(ctx, []config.ChannelConfig{{Username: "header_user"}})
+
+	if _, _, err := mon.checkStreamStatus(mon.runCtx, "header_user"); err != nil {
+		t.Fatalf("checkStreamStatus() error: %v", err)
+	}
+	if got.Get("User-Agent") != config.DefaultUserAgent {
+		t.Errorf("User-Agent = %q", got.Get("User-Agent"))
+	}
+	if got.Get("Accept") != roomPageAccept {
+		t.Errorf("Accept = %q", got.Get("Accept"))
+	}
+	if got.Get("Referer") != roomPageReferer {
+		t.Errorf("Referer = %q", got.Get("Referer"))
+	}
+	if got.Get("Sec-Fetch-Mode") != "navigate" {
+		t.Errorf("Sec-Fetch-Mode = %q", got.Get("Sec-Fetch-Mode"))
+	}
+}
+
+func TestRoomPageForbiddenStartsAndSuccessClearsCooldown(t *testing.T) {
+	mon := New(testContext(), nil)
+	delay := mon.noteRoomPageForbidden("")
+	if delay != initial403Cooldown {
+		t.Fatalf("403 cooldown = %s, want %s", delay, initial403Cooldown)
+	}
+	if mon.room403Failures != 1 || time.Until(mon.room403Until) <= 0 {
+		t.Fatalf("403 state not recorded: failures=%d until=%s", mon.room403Failures, mon.room403Until)
+	}
+	mon.noteRoomPageSuccess()
+	if mon.room403Failures != 1 || time.Until(mon.room403Until) <= 0 {
+		t.Fatal("a concurrent success cleared the active 403 cooldown")
+	}
+
+	mon.room403Until = time.Now().Add(-time.Second)
+	mon.noteRoomPageSuccess()
+	if mon.room403Failures != 0 || !mon.room403Until.IsZero() {
+		t.Fatalf("success did not clear 403 state: failures=%d until=%s", mon.room403Failures, mon.room403Until)
+	}
+}
+
+func TestCheckStreamStatus403StartsSharedCooldown(t *testing.T) {
+	ctx := testContext()
+	ctx.Resty.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp := response(req, http.StatusForbidden, "text/html", []byte("blocked"))
+		resp.Header.Set("CF-Ray", "test-ray-MAD")
+		return resp, nil
+	}))
+	mon := New(ctx, []config.ChannelConfig{{Username: "blocked_user"}})
+
+	_, _, err := mon.checkStreamStatus(mon.runCtx, "blocked_user")
+	if err == nil || !strings.Contains(err.Error(), "pausing all room probes for 30s") ||
+		!strings.Contains(err.Error(), "test-ray-MAD") {
+		t.Fatalf("checkStreamStatus() error = %v", err)
+	}
+	if mon.room403Failures != 1 || time.Until(mon.room403Until) <= 0 {
+		t.Fatalf("403 state not recorded: failures=%d until=%s", mon.room403Failures, mon.room403Until)
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 8, 28, 12, 0, 0, 0, time.UTC)
+	if got, ok := parseRetryAfter("45", now); !ok || got != 45*time.Second {
+		t.Fatalf("seconds Retry-After = %s, %v", got, ok)
+	}
+	if got, ok := parseRetryAfter("Fri, 28 Aug 2026 12:01:00 GMT", now); !ok || got != time.Minute {
+		t.Fatalf("date Retry-After = %s, %v", got, ok)
+	}
+	mon := New(testContext(), nil)
+	if got := mon.noteRoomPageForbidden("9223372036854775807"); got != max403Cooldown {
+		t.Fatalf("large Retry-After cooldown = %s, want %s", got, max403Cooldown)
+	}
+}
+
+func TestRoomRequestWaitHonorsCancellation(t *testing.T) {
+	for _, cooldown := range []time.Duration{0, time.Minute} {
+		mon := New(testContext(), nil)
+		mon.room403Until = time.Now().Add(cooldown)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := mon.waitForRoomRequest(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled wait with cooldown %s: %v", cooldown, err)
+		}
+		if !mon.nextRoomRequest.IsZero() {
+			t.Fatal("canceled probe consumed a request slot")
+		}
+	}
+}
+
 func TestCheckStreamStatusTreatsRoomLoginRedirectAsOffline(t *testing.T) {
 	ctx := testContext()
 	ctx.Resty.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {

@@ -86,6 +86,8 @@ func (r *Recorder) recordCombinedStream(
 		"ffmpeg",
 		"-hide_banner",
 		"-loglevel", "warning",
+		"-xerror",
+		"-err_detect", "explode",
 		"-user_agent", userAgent,
 		"-headers", ffmpegHeaders.String(),
 		"-i", streamURL,
@@ -115,24 +117,26 @@ func (r *Recorder) recordCombinedStream(
 	go func() {
 		ffmpegDone <- command.Wait()
 	}()
-	stopFFmpeg := func() {
+	stopFFmpeg := func() error {
 		_, _ = io.WriteString(stdin, "q\n")
 		_ = stdin.Close()
 		select {
-		case <-ffmpegDone:
+		case err := <-ffmpegDone:
+			return err
 		case <-time.After(ffmpegQuitTimeout):
 			r.app.Logger.Warn("ffmpeg did not exit after quit; interrupting",
 				"username", r.cfg.Username,
 			)
 			_ = command.Process.Signal(syscall.SIGINT)
 			select {
-			case <-ffmpegDone:
+			case err := <-ffmpegDone:
+				return err
 			case <-time.After(ffmpegInterruptTimeout):
 				r.app.Logger.Warn("ffmpeg did not exit after interrupt; killing",
 					"username", r.cfg.Username,
 				)
 				_ = command.Process.Kill()
-				<-ffmpegDone
+				return <-ffmpegDone
 			}
 		}
 	}
@@ -170,18 +174,24 @@ capturing:
 
 		case <-ctx.Done():
 			result.Status = StatusCompleted
-			stopFFmpeg()
+			if err := stopFFmpeg(); err != nil {
+				setRecordError(&result, fmt.Errorf("stop ffmpeg: %w", err))
+			}
 			break capturing
 
 		case <-durationReached:
 			result.Status = StatusMaxDuration
-			stopFFmpeg()
+			if err := stopFFmpeg(); err != nil {
+				setRecordError(&result, fmt.Errorf("stop ffmpeg: %w", err))
+			}
 			break capturing
 
 		case <-checkSize:
 			if fileSize(partialPath) >= r.cfg.MaxFilesize {
 				result.Status = StatusMaxFilesize
-				stopFFmpeg()
+				if err := stopFFmpeg(); err != nil {
+					setRecordError(&result, fmt.Errorf("stop ffmpeg: %w", err))
+				}
 				break capturing
 			}
 		}

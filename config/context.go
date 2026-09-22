@@ -47,6 +47,12 @@ func NewAppContext(logger *slog.Logger, headers map[string]string, enableHTTP3 b
 	if headers != nil {
 		client.SetHeaders(headers)
 	}
+	// An empty User-Agent in an extra-headers file must not erase the project
+	// default. Chaturbate can reject anonymous/non-browser probes, and the
+	// example headers file historically made this easy to do accidentally.
+	if client.Header.Get("User-Agent") == "" {
+		client.SetHeader("User-Agent", DefaultUserAgent)
+	}
 	return &AppContext{
 		Resty:          client,
 		Logger:         logger,

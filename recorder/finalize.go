@@ -15,6 +15,9 @@ import (
 var finalizeMediaFiles = runFFmpegAndProbe
 
 func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, outputPath string, result *Result) {
+	// Capture errors describe why collection stopped, not whether the complete
+	// fragments already written are usable. Publish only after muxing and probing;
+	// preserve the capture error so the monitor still schedules recovery.
 	videoSize := fileSize(videoPath)
 	audioSize := fileSize(audioPath)
 	if videoSize == 0 || audioSize == 0 {
@@ -84,9 +87,12 @@ func runFFmpegAndProbe(_ *config.AppContext, _ string, videoPath, audioPath, out
 		"ffmpeg",
 		"-hide_banner",
 		"-loglevel", "warning",
+		"-xerror",
+		"-err_detect", "explode",
 		"-copyts",
 		"-start_at_zero",
 		"-i", videoPath,
+		"-err_detect", "explode",
 		"-i", audioPath,
 		"-map", "0:v:0",
 		"-map", "1:a:0",

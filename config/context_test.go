@@ -62,6 +62,14 @@ func TestAppContext_NilHeaders(t *testing.T) {
 	}
 }
 
+func TestAppContext_EmptyUserAgentUsesDefault(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	ctx := NewAppContext(logger, map[string]string{"User-Agent": ""}, false)
+	if got := ctx.Resty.Header.Get("User-Agent"); got != DefaultUserAgent {
+		t.Errorf("expected default User-Agent, got %q", got)
+	}
+}
+
 func TestAppContext_HTTP3(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	ctx := NewAppContext(logger, nil, true)
