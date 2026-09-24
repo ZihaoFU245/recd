@@ -343,10 +343,14 @@ func TestRecorderPreservesMediaAfterCaptureFailure(t *testing.T) {
 				}
 				return os.WriteFile(output, []byte("validated"), 0644)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			result := New(app, config.ChannelConfig{Username: "broken", Pattern: filepath.Join(t.TempDir(), "{{.Username}}")}, "https://segments.test/master.m3u8").Run(ctx)
-			if result.Status != StatusError || !result.FastRetry || result.Err == nil {
+			if failure == "timeout" {
+				if result.Status != StatusCompleted || result.Err != nil {
+					t.Fatalf("transient outage split recording: %+v", result)
+				}
+			} else if result.Status != StatusError || !result.FastRetry || result.Err == nil {
 				t.Fatalf("capture result = %+v", result)
 			}
 			assertExists(t, result.Path)

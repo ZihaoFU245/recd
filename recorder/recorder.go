@@ -325,7 +325,7 @@ func maxFilesizeReached(maxBytes int64, progress map[string]trackProgress) bool 
 func trackDrift(progress map[string]trackProgress) (time.Duration, time.Duration, bool) {
 	video, hasVideo := progress["video"]
 	audio, hasAudio := progress["audio"]
-	if !hasVideo || !hasAudio || video.mediaEnd.IsZero() || audio.mediaEnd.IsZero() {
+	if !hasVideo || !hasAudio || video.recovering || audio.recovering || video.mediaEnd.IsZero() || audio.mediaEnd.IsZero() {
 		return 0, 0, false
 	}
 	drift := video.mediaEnd.Sub(audio.mediaEnd)

@@ -206,7 +206,9 @@ def find_output(output_dir, prefix):
     )
     if not candidates:
         raise RuntimeError(f"no MKV matching {prefix}_*.mkv in {output_dir}")
-    return candidates[-1]
+    if len(candidates) != 1:
+        raise RuntimeError(f"recording split into {len(candidates)} files in {output_dir}")
+    return candidates[0]
 
 
 def ffprobe(path, repo, min_duration):

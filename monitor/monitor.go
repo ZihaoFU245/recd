@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -257,7 +258,11 @@ func (m *Monitor) startRecorderLocked(username, hlsSource string) {
 
 func (m *Monitor) handleResult(completed recordingResult) {
 	result := completed.result
-	m.ctx.Logger.Info("recorder finished",
+	level := slog.LevelInfo
+	if result.Err != nil {
+		level = slog.LevelError
+	}
+	m.ctx.Logger.Log(m.runCtx, level, "recorder finished",
 		"username", completed.username,
 		"status", result.Status.String(),
 		"duration", result.Duration,

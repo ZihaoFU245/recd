@@ -43,12 +43,27 @@ default. Room-page probes are paced across channels and temporarily pause after
 an HTTP 403 to avoid amplifying an upstream anti-bot or rate-limit response.
 
 `max_duration` is measured in minutes of collected media. On the separate
-audio/video HLS path, transient network errors, HTTP 408/429, and server errors
-are retried twice with 1s and 2s delays. Forward media sequence gaps log the
-missing segment count and continue in the same recording, preserving fragment
-timestamps; missing footage can leave playback gaps. Persistent request failures,
-discontinuities, and changed initialization segments stop the session; the
-monitor then probes for a fresh session with new temporary tracks.
+audio/video HLS path, playlist polling runs independently of four segment
+downloaders per track. Timeouts, truncated or empty downloads, HTTP 404/408/429,
+and server errors retry for up to 60 seconds, with delays increasing from 1 to
+5 seconds. Complete segments are buffered in `TMPDIR` and written in sequence;
+a failed request never advances the recording cursor. The pending queue is
+bounded to 256 segments per track (each response is limited to 16 MiB).
+
+Recovery keeps the originally selected rendition and copies the original media
+without re-encoding. Known segment URLs remain queued after leaving the sliding
+playlist. For this CDN's numbered segment paths, missed URLs can also be
+reconstructed when both surrounding segments establish the same rendition,
+encoder epoch, session, and initialization map. Estimated durations for those
+reconstructed descriptors affect bookkeeping only; original fragment timestamps
+and encoded media remain untouched. Opaque or incompatible URLs are never guessed.
+
+If a missing URI returns in a later playlist, it is queued for recovery. Missing
+URIs that cannot be reconstructed have a 60-second recovery window. Permanently
+unavailable segments, exhausted retries, discontinuities, and changed
+initialization segments end the session with an explicit error; the monitor
+logs failed recording results at ERROR level and schedules a fresh session.
+Recovery cannot restore footage already deleted by the upstream CDN.
 Stale or unchanged playlists are tolerated for at least 60 seconds without
 new media (or three target durations, whichever is longer). A backward sequence
 with a newer media timestamp still triggers a fresh session. Initialization

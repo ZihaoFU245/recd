@@ -52,6 +52,9 @@ type trackWorker struct {
 	segmentsWritten uint64
 	missedSegments  uint64
 	lastProgress    time.Time
+	retryWindow     time.Duration
+	retryInterval   time.Duration
+	recovering      bool
 }
 
 type trackProgress struct {
@@ -60,6 +63,7 @@ type trackProgress struct {
 	size           int64
 	mediaEnd       time.Time
 	targetDuration float64
+	recovering     bool
 }
 
 type trackEvent struct {
@@ -200,24 +204,7 @@ func (w *trackWorker) fetchPlaylist(ctx context.Context) (*m3u8.MediaPlaylist, e
 }
 
 func (w *trackWorker) run(ctx context.Context, initial *m3u8.MediaPlaylist, start int, events chan<- trackEvent, pollInterval time.Duration) {
-	err := w.processPlaylist(ctx, initial, start)
-	if err == nil {
-		err = w.sendProgress(ctx, events)
-	}
-	for err == nil {
-		if err = waitFor(ctx, pollInterval); err != nil {
-			break
-		}
-
-		var media *m3u8.MediaPlaylist
-		media, err = w.fetchPlaylist(ctx)
-		if err == nil {
-			err = w.processPlaylist(ctx, media, 0)
-		}
-		if err == nil {
-			err = w.sendProgress(ctx, events)
-		}
-	}
+	err := w.collect(ctx, initial, start, events, pollInterval)
 
 	// The supervisor drains one completion event per worker, and the channel is
 	// buffered so both workers can finish concurrently during cancellation.
@@ -231,6 +218,7 @@ func (w *trackWorker) sendProgress(ctx context.Context, events chan<- trackEvent
 		size:           w.size,
 		mediaEnd:       w.mediaEnd,
 		targetDuration: w.targetDuration,
+		recovering:     w.recovering,
 	}
 	select {
 	case events <- trackEvent{progress: progress}:
@@ -242,8 +230,16 @@ func (w *trackWorker) sendProgress(ctx context.Context, events chan<- trackEvent
 
 func (w *trackWorker) processPlaylist(ctx context.Context, media *m3u8.MediaPlaylist, start int) error {
 	w.targetDuration = media.TargetDuration
+	segments, err := playlistSegments(media, start)
+	if err != nil {
+		return err
+	}
+	return w.processSegments(ctx, segments)
+}
+
+func playlistSegments(media *m3u8.MediaPlaylist, start int) ([]*m3u8.MediaSegment, error) {
 	if start < 0 || start > len(media.Segments) {
-		return fmt.Errorf("%s invalid playlist start index %d", w.name, start)
+		return nil, fmt.Errorf("invalid playlist start index %d", start)
 	}
 	// The decoder attaches a map only to the segment immediately following
 	// its tag. Carry it across skipped segments, but download it only when
@@ -263,7 +259,7 @@ func (w *trackWorker) processPlaylist(ctx context.Context, media *m3u8.MediaPlay
 			segments = append(segments, &copy)
 		}
 	}
-	return w.processSegments(ctx, segments)
+	return segments, nil
 }
 
 func (w *trackWorker) processSegments(ctx context.Context, segments []*m3u8.MediaSegment) error {
@@ -332,29 +328,36 @@ func (w *trackWorker) processSegments(ctx context.Context, segments []*m3u8.Medi
 		if err != nil {
 			return fmt.Errorf("%s segment seq %d: %w", w.name, segment.SeqId, err)
 		}
-		if err := writeAll(w.writer, body); err != nil {
-			return fmt.Errorf("%s segment seq %d write: %w", w.name, segment.SeqId, err)
+		if err := w.appendSegment(segment, body, segmentURL); err != nil {
+			return err
 		}
-		w.size += int64(len(body))
-		w.lastSeq = segment.SeqId
-		w.haveLastSeq = true
-		w.segmentsWritten++
-		w.lastProgress = time.Now()
-		w.duration += segment.Duration
-		if !segment.ProgramDateTime.IsZero() {
-			w.mediaEnd = segment.ProgramDateTime.Add(durationFromSeconds(segment.Duration))
-		} else if !w.mediaEnd.IsZero() {
-			w.mediaEnd = w.mediaEnd.Add(durationFromSeconds(segment.Duration))
-		}
-		w.app.Logger.Debug("media segment recorded",
-			"username", w.username,
-			"track", w.name,
-			"sequence", segment.SeqId,
-			"duration", segment.Duration,
-			"bytes", len(body),
-			"url", safeURL(segmentURL),
-		)
 	}
+	return nil
+}
+
+func (w *trackWorker) appendSegment(segment *m3u8.MediaSegment, body []byte, segmentURL string) error {
+	if err := writeAll(w.writer, body); err != nil {
+		return fmt.Errorf("%s segment seq %d write: %w", w.name, segment.SeqId, err)
+	}
+	w.size += int64(len(body))
+	w.lastSeq = segment.SeqId
+	w.haveLastSeq = true
+	w.segmentsWritten++
+	w.lastProgress = time.Now()
+	w.duration += segment.Duration
+	if !segment.ProgramDateTime.IsZero() {
+		w.mediaEnd = segment.ProgramDateTime.Add(durationFromSeconds(segment.Duration))
+	} else if !w.mediaEnd.IsZero() {
+		w.mediaEnd = w.mediaEnd.Add(durationFromSeconds(segment.Duration))
+	}
+	w.app.Logger.Debug("media segment recorded",
+		"username", w.username,
+		"track", w.name,
+		"sequence", segment.SeqId,
+		"duration", segment.Duration,
+		"bytes", len(body),
+		"url", safeURL(segmentURL),
+	)
 	return nil
 }
 
@@ -403,24 +406,35 @@ func (w *trackWorker) writeInitMap(ctx context.Context, initMap *m3u8.Map) error
 }
 
 // Retry transient transport and server failures without discarding the session.
-// Keep the budget short because live playlists have a sliding media window.
+// Collector workers use a bounded recovery window while discovery continues independently.
 func (w *trackWorker) downloadWithRetry(ctx context.Context, kind, requestURL string) ([]byte, error) {
+	if w.retryWindow > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, w.retryWindow)
+		defer cancel()
+	}
+	var lastErr error
 	for attempt := 0; ; attempt++ {
 		body, err := w.fetchBody(ctx, kind, requestURL)
 		if err == nil {
 			return body, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, &requestError{err: fmt.Errorf("%s recovery interrupted: %w", kind, errors.Join(lastErr, ctx.Err()))}
 		}
+		lastErr = err
 		var requestErr *requestError
-		if attempt >= 2 || !errors.As(err, &requestErr) || !requestErr.retrySameURL {
+		if (w.retryWindow == 0 && attempt >= 2) || !errors.As(err, &requestErr) || !requestErr.retrySameURL {
 			return nil, err
 		}
-		delay := time.Duration(attempt+1) * time.Second
+		interval := w.retryInterval
+		if interval <= 0 {
+			interval = time.Second
+		}
+		delay := time.Duration(min(attempt+1, 5)) * interval
 		w.app.Logger.Warn("temporary HLS request failure; retrying", "username", w.username, "track", w.name, "attempt", attempt+1, "delay", delay, "error", err)
 		if err := waitFor(ctx, delay); err != nil {
-			return nil, err
+			return nil, &requestError{err: fmt.Errorf("%s recovery exhausted: %w", kind, errors.Join(lastErr, err))}
 		}
 	}
 }
@@ -452,7 +466,7 @@ func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([
 		_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
 		return nil, &requestError{
 			err:          fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
-			retrySameURL: status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500,
+			retrySameURL: status == http.StatusNotFound || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500,
 		}
 	}
 	if length := response.RawResponse.ContentLength; length > maxResponseBodyBytes {
@@ -501,7 +515,7 @@ func fetchHTTPBytes(ctx context.Context, app *config.AppContext, referer, kind, 
 		status := response.StatusCode()
 		return nil, &requestError{
 			err:          fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
-			retrySameURL: status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500,
+			retrySameURL: status == http.StatusNotFound || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500,
 		}
 	}
 	return response.Body(), nil
