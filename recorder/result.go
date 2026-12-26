@@ -33,10 +33,12 @@ func (s Status) String() string {
 // Result is returned to the monitor after one recording session finishes.
 // Session identity and username belong to the monitor, not the recorder.
 type Result struct {
-	Status    Status
-	Err       error
-	FastRetry bool
-	Duration  time.Duration
-	Filesize  int64
-	Path      string
+	Status        Status
+	Err           error
+	FastRetry     bool
+	Duration      time.Duration
+	MediaDuration time.Duration
+	expected      trackDurations
+	Filesize      int64
+	Path          string
 }

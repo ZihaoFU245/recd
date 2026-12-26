@@ -85,3 +85,25 @@ func TestAppContext_HTTP3(t *testing.T) {
 		t.Fatalf("close HTTP/3 transport a second time: %v", err)
 	}
 }
+
+func TestExtraHeadersStayOnRoomOrigin(t *testing.T) {
+	headers := map[string]string{"Cookie": "session=private", "Authorization": "secret", "X-Private": "private", "User-Agent": "browser"}
+	app := NewAppContext(slog.Default(), headers, false)
+	defer app.Close()
+	req, err := http.NewRequest("GET", "https://cdn.test/media", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range headers {
+		if k != "User-Agent" && app.Resty.Header.Get(k) != "" {
+			t.Errorf("%s on media client", k)
+		}
+		req.Header.Set(k, v)
+	}
+	if err := app.Resty.GetClient().CheckRedirect(req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Header) != 1 || req.UserAgent() != "browser" {
+		t.Fatal("private headers survived redirect")
+	}
+}

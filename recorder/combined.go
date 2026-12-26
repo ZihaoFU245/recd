@@ -8,11 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+
 	"syscall"
 	"time"
-
-	"recd/config"
 )
 
 const (
@@ -56,32 +54,7 @@ func (r *Recorder) recordCombinedStream(
 		return result
 	}
 	referer := fmt.Sprintf("https://chaturbate.com/%s/", r.cfg.Username)
-	userAgent := config.DefaultUserAgent
-	if r.app.Headers["User-Agent"] != "" {
-		userAgent = r.app.Headers["User-Agent"]
-	}
-	headers := map[string]string{
-		"Referer":    referer,
-		"User-Agent": userAgent,
-	}
-	for key, value := range r.app.Headers {
-		headers[key] = value
-	}
-	headers["Referer"] = referer
-	var ffmpegHeaders strings.Builder
-	for key, value := range headers {
-		// ffmpeg expects one CRLF-delimited header argument. Reject unsafe
-		// names and strip line breaks from values before constructing it.
-		value = strings.ReplaceAll(value, "\r", "")
-		value = strings.ReplaceAll(value, "\n", "")
-		if key == "" || value == "" || strings.ContainsAny(key, "\r\n:") {
-			continue
-		}
-		ffmpegHeaders.WriteString(key)
-		ffmpegHeaders.WriteString(": ")
-		ffmpegHeaders.WriteString(value)
-		ffmpegHeaders.WriteString("\r\n")
-	}
+	userAgent := r.app.Resty.Header.Get("User-Agent")
 	command := exec.Command(
 		"ffmpeg",
 		"-hide_banner",
@@ -89,7 +62,7 @@ func (r *Recorder) recordCombinedStream(
 		"-xerror",
 		"-err_detect", "explode",
 		"-user_agent", userAgent,
-		"-headers", ffmpegHeaders.String(),
+		"-referer", referer,
 		"-i", streamURL,
 		"-c", "copy",
 		"-f", "matroska",
@@ -166,9 +139,7 @@ capturing:
 			if err != nil {
 				setRecordError(&result, fmt.Errorf("ffmpeg exited: %w", err))
 			} else {
-				setRecordError(&result, fmt.Errorf(
-					"ffmpeg ended before the monitor stopped the recording",
-				))
+				result.Status = StatusCompleted
 			}
 			break capturing
 
@@ -200,6 +171,10 @@ capturing:
 	if err := probeMediaFile(partialPath); err != nil {
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("validate combined media: %w", err))
+		if fileSize(partialPath) > 0 {
+			removePartial = false
+			result.Err = errors.Join(result.Err, fmt.Errorf("retained unvalidated recording at %s", partialPath))
+		}
 		return result
 	}
 	if fileSize(partialPath) == 0 {
@@ -207,12 +182,14 @@ capturing:
 		result.Err = errors.Join(result.Err, fmt.Errorf("validated partial output is empty"))
 		return result
 	}
-	if err := os.Rename(partialPath, outputPath); err != nil {
+	outputPath, err = publishMedia(partialPath, outputPath)
+	if err != nil {
+		removePartial = false
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("publish output: %w", err))
 		return result
 	}
-	removePartial = false
+	result.Path = outputPath
 	result.Filesize = fileSize(outputPath)
 	if result.Filesize == 0 {
 		result.Status = StatusError

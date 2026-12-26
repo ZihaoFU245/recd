@@ -34,6 +34,8 @@ func (m *Monitor) checkStreamStatus(parent context.Context, username string) (bo
 	url := fmt.Sprintf("https://chaturbate.com/%s/", username)
 	resp, err := m.ctx.Resty.R().
 		SetContext(reqCtx).
+		SetHeaders(m.ctx.Headers).
+		SetHeader("User-Agent", m.ctx.Resty.Header.Get("User-Agent")).
 		SetHeaders(map[string]string{
 			"Accept":                    roomPageAccept,
 			"Accept-Language":           "en-US,en;q=0.9",
@@ -112,7 +114,10 @@ func (m *Monitor) checkStreamStatus(parent context.Context, username string) (bo
 			dossier.BroadcasterUsername,
 		)
 	}
-	if dossier.RoomStatus != "public" || dossier.HlsSource == "" {
+	if dossier.RoomStatus == "public" && strings.TrimSpace(dossier.HlsSource) == "" {
+		return false, "", fmt.Errorf("public room has no HLS source")
+	}
+	if dossier.RoomStatus != "public" {
 		return false, "", nil
 	}
 	return true, dossier.HlsSource, nil

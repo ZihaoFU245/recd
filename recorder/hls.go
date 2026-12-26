@@ -12,11 +12,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"recd/config"
 
-	"github.com/grafov/m3u8"
+	"github.com/Eyevinn/hls-m3u8/m3u8"
 )
 
 const maxResponseBodyBytes = 16 << 20
@@ -25,6 +26,7 @@ const maxResponseBodyBytes = 16 << 20
 type requestError struct {
 	err          error
 	retrySameURL bool
+	denied       bool
 }
 
 func (e *requestError) Error() string { return e.err.Error() }
@@ -38,7 +40,14 @@ type trackWorker struct {
 	referer  string
 	writer   io.Writer
 
-	bodyBuf bytes.Buffer
+	bodyBuf     bytes.Buffer
+	strictMedia bool
+	initData    []byte
+	rotate      bool
+	terminal    atomic.Pointer[time.Time]
+	peer        *trackWorker
+	owner       *Recorder
+	master      string
 
 	lastSeq         uint64
 	haveLastSeq     bool
@@ -50,7 +59,6 @@ type trackWorker struct {
 	mediaEnd        time.Time
 	targetDuration  float64
 	segmentsWritten uint64
-	missedSegments  uint64
 	lastProgress    time.Time
 	retryWindow     time.Duration
 	retryInterval   time.Duration
@@ -67,6 +75,7 @@ type trackProgress struct {
 }
 
 type trackEvent struct {
+	gate     chan struct{}
 	progress *trackProgress
 	err      error
 	done     bool
@@ -177,21 +186,30 @@ func absInt(value int) int {
 }
 
 func (w *trackWorker) fetchPlaylist(ctx context.Context) (*m3u8.MediaPlaylist, error) {
-	body, err := w.downloadWithRetry(ctx, w.name+" playlist", w.url)
+	var media *m3u8.MediaPlaylist
+	_, err := w.downloadChecked(ctx, w.name+" playlist", func() string { return w.url }, func(body []byte) error {
+		playlist, kind, err := m3u8.DecodeFrom(bytes.NewReader(body), true)
+		if err != nil {
+			return fmt.Errorf("parse %s playlist: %w", w.name, err)
+		}
+		if kind != m3u8.MEDIA {
+			return fmt.Errorf("expected media playlist for %s, got %v", w.name, kind)
+		}
+		media = playlist.(*m3u8.MediaPlaylist)
+		if media.TargetDuration == 0 || (media.Count() == 0 && !media.Closed) {
+			return fmt.Errorf("incomplete %s playlist", w.name)
+		}
+		for seg := range media.AllSegments() {
+			if seg != nil && (seg.URI == "" || seg.Duration <= 0 || math.IsNaN(seg.Duration) || math.IsInf(seg.Duration, 0)) {
+				return fmt.Errorf("invalid %s segment descriptor", w.name)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	playlist, listType, err := m3u8.DecodeFrom(bytes.NewReader(body), true)
-	if err != nil {
-		return nil, &requestError{
-			err: fmt.Errorf("parse %s playlist: %w", w.name, err),
-		}
-	}
-	if listType != m3u8.MEDIA {
-		return nil, &requestError{err: fmt.Errorf("expected media playlist for %s, got %v", w.name, listType)}
-	}
-	media := playlist.(*m3u8.MediaPlaylist)
-	w.targetDuration = media.TargetDuration
+	w.targetDuration = float64(media.TargetDuration)
 	w.app.Logger.Debug("media playlist parsed",
 		"username", w.username,
 		"track", w.name,
@@ -228,15 +246,6 @@ func (w *trackWorker) sendProgress(ctx context.Context, events chan<- trackEvent
 	}
 }
 
-func (w *trackWorker) processPlaylist(ctx context.Context, media *m3u8.MediaPlaylist, start int) error {
-	w.targetDuration = media.TargetDuration
-	segments, err := playlistSegments(media, start)
-	if err != nil {
-		return err
-	}
-	return w.processSegments(ctx, segments)
-}
-
 func playlistSegments(media *m3u8.MediaPlaylist, start int) ([]*m3u8.MediaSegment, error) {
 	if start < 0 || start > len(media.Segments) {
 		return nil, fmt.Errorf("invalid playlist start index %d", start)
@@ -245,11 +254,10 @@ func playlistSegments(media *m3u8.MediaPlaylist, start int) ([]*m3u8.MediaSegmen
 	// its tag. Carry it across skipped segments, but download it only when
 	// writing new media. The header map may belong to an older stream epoch.
 	activeMap := media.Map
-	segments := make([]*m3u8.MediaSegment, 0, len(media.Segments)-start)
-	for index, segment := range media.Segments {
-		if segment == nil {
-			continue
-		}
+	segments := make([]*m3u8.MediaSegment, 0, int(media.Count()))
+	index := -1
+	for segment := range media.AllSegments() {
+		index++
 		if segment.Map != nil {
 			activeMap = segment.Map
 		}
@@ -260,79 +268,6 @@ func playlistSegments(media *m3u8.MediaPlaylist, start int) ([]*m3u8.MediaSegmen
 		}
 	}
 	return segments, nil
-}
-
-func (w *trackWorker) processSegments(ctx context.Context, segments []*m3u8.MediaSegment) error {
-	if w.lastProgress.IsZero() {
-		w.lastProgress = time.Now()
-	}
-	var newSegments []*m3u8.MediaSegment
-	for _, segment := range segments {
-		if segment != nil && (!w.haveLastSeq || segment.SeqId > w.lastSeq) {
-			newSegments = append(newSegments, segment)
-		}
-	}
-	if len(newSegments) == 0 {
-		if w.haveLastSeq {
-			// Decoded playlists have a capacity-sized slice with a nil tail, so
-			// scan backward instead of inspecting segments[len(segments)-1].
-			for index := len(segments) - 1; index >= 0; index-- {
-				if last := segments[index]; last != nil {
-					// A lower sequence alone can be a stale CDN response. Only
-					// newer media timestamps establish an actual sequence reset.
-					if last.SeqId < w.lastSeq && !w.mediaEnd.IsZero() &&
-						!last.ProgramDateTime.IsZero() && !last.ProgramDateTime.Before(w.mediaEnd) {
-						return &requestError{err: fmt.Errorf(
-							"%s media sequence moved backwards: last=%d playlist_last=%d",
-							w.name,
-							w.lastSeq,
-							last.SeqId,
-						)}
-					}
-					break
-				}
-			}
-		}
-		// Bound the wait even when both tracks serve unchanged playlists (in
-		// which case comparing A/V drift would never detect the stall).
-		window := max(minStallWindow, durationFromSeconds(3*w.targetDuration))
-		if time.Since(w.lastProgress) >= window {
-			return &requestError{err: fmt.Errorf("%s playlist made no media progress for %s", w.name, window)}
-		}
-		return nil
-	}
-	for _, segment := range newSegments {
-		if w.haveLastSeq && segment.SeqId > w.lastSeq+1 {
-			// A sliding playlist can advance past media we never saw. Keep
-			// the available fragments and their timestamps in this recording;
-			// restarting only loses more media while the monitor probes again.
-			missed := segment.SeqId - w.lastSeq - 1
-			w.missedSegments += missed
-			w.app.Logger.Warn("HLS media sequence gap; continuing recording",
-				"username", w.username, "track", w.name,
-				"last_sequence", w.lastSeq, "next_sequence", segment.SeqId,
-				"missed", missed, "missed_total", w.missedSegments,
-			)
-		}
-		if segment.Discontinuity && w.haveLastSeq {
-			return &requestError{err: fmt.Errorf("%s discontinuity at sequence %d", w.name, segment.SeqId)}
-		}
-		if err := w.writeInitMap(ctx, segment.Map); err != nil {
-			return err
-		}
-		segmentURL, err := resolveURL(w.url, segment.URI)
-		if err != nil {
-			return fmt.Errorf("%s segment seq %d URI: %w", w.name, segment.SeqId, err)
-		}
-		body, err := w.downloadWithRetry(ctx, w.name+" segment", segmentURL)
-		if err != nil {
-			return fmt.Errorf("%s segment seq %d: %w", w.name, segment.SeqId, err)
-		}
-		if err := w.appendSegment(segment, body, segmentURL); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (w *trackWorker) appendSegment(segment *m3u8.MediaSegment, body []byte, segmentURL string) error {
@@ -392,6 +327,9 @@ func (w *trackWorker) writeInitMap(ctx context.Context, initMap *m3u8.Map) error
 	if err := writeAll(w.writer, body); err != nil {
 		return fmt.Errorf("%s init segment write: %w", w.name, err)
 	}
+	if w.rotate {
+		w.initData = bytes.Clone(body)
+	}
 	w.size += int64(len(body))
 	w.initURL = initURL
 	w.initHash = initHash
@@ -408,6 +346,11 @@ func (w *trackWorker) writeInitMap(ctx context.Context, initMap *m3u8.Map) error
 // Retry transient transport and server failures without discarding the session.
 // Collector workers use a bounded recovery window while discovery continues independently.
 func (w *trackWorker) downloadWithRetry(ctx context.Context, kind, requestURL string) ([]byte, error) {
+	return w.downloadChecked(ctx, kind, func() string { return requestURL }, func(body []byte) error {
+		return validateMedia(body, strings.HasSuffix(kind, " init"), w.strictMedia)
+	})
+}
+func (w *trackWorker) downloadChecked(ctx context.Context, kind string, requestURL func() string, check func([]byte) error) ([]byte, error) {
 	if w.retryWindow > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, w.retryWindow)
@@ -415,9 +358,15 @@ func (w *trackWorker) downloadWithRetry(ctx context.Context, kind, requestURL st
 	}
 	var lastErr error
 	for attempt := 0; ; attempt++ {
-		body, err := w.fetchBody(ctx, kind, requestURL)
+		body, err := w.fetchBody(ctx, kind, requestURL())
 		if err == nil {
-			return body, nil
+			if err = check(body); err == nil {
+				if attempt > 0 {
+					w.app.Logger.Info("HLS request recovered", "username", w.username, "kind", kind, "retries", attempt)
+				}
+				return body, nil
+			}
+			err = &requestError{err: err, retrySameURL: true}
 		}
 		if ctx.Err() != nil {
 			return nil, &requestError{err: fmt.Errorf("%s recovery interrupted: %w", kind, errors.Join(lastErr, ctx.Err()))}
@@ -440,6 +389,9 @@ func (w *trackWorker) downloadWithRetry(ctx context.Context, kind, requestURL st
 }
 
 func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([]byte, error) {
+	if w.bodyBuf.Cap() > 2<<20 {
+		w.bodyBuf = bytes.Buffer{}
+	}
 	w.bodyBuf.Reset()
 	response, err := w.app.Resty.R().
 		SetContext(ctx).
@@ -466,17 +418,22 @@ func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([
 		_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
 		return nil, &requestError{
 			err:          fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
+			denied:       status == 401 || status == 403 || status == 410,
 			retrySameURL: status == http.StatusNotFound || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500,
 		}
 	}
-	if length := response.RawResponse.ContentLength; length > maxResponseBodyBytes {
+	limit := int64(maxResponseBodyBytes)
+	if strings.HasSuffix(kind, " playlist") || strings.HasSuffix(kind, " init") {
+		limit = 2 << 20
+	}
+	if length := response.RawResponse.ContentLength; length > limit {
 		return nil, fmt.Errorf("%s GET %s: response body is %d bytes, limit is %d",
-			kind, safeURL(requestURL), length, maxResponseBodyBytes)
+			kind, safeURL(requestURL), length, limit)
 	} else if length > 0 {
-		w.bodyBuf.Grow(int(length))
+		w.bodyBuf.Grow(int(length) + bytes.MinRead)
 	}
 
-	limited := io.LimitReader(body, maxResponseBodyBytes+1)
+	limited := io.LimitReader(body, limit+1)
 	size, err := w.bodyBuf.ReadFrom(limited)
 	if err != nil {
 		return nil, &requestError{
@@ -487,10 +444,10 @@ func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([
 	if size == 0 {
 		return nil, &requestError{err: fmt.Errorf("%s GET %s: empty response body", kind, safeURL(requestURL)), retrySameURL: true}
 	}
-	if size > maxResponseBodyBytes {
+	if size > limit {
 		w.bodyBuf.Reset()
 		return nil, fmt.Errorf("%s GET %s: response body exceeds %d bytes",
-			kind, safeURL(requestURL), maxResponseBodyBytes)
+			kind, safeURL(requestURL), limit)
 	}
 
 	w.app.Logger.Debug("HTTP media response",
@@ -504,21 +461,8 @@ func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([
 }
 
 func fetchHTTPBytes(ctx context.Context, app *config.AppContext, referer, kind, requestURL string) ([]byte, error) {
-	response, err := app.Resty.R().SetContext(ctx).SetHeader("Referer", referer).Get(requestURL)
-	if err != nil {
-		return nil, &requestError{
-			err:          fmt.Errorf("%s GET %s: %w", kind, safeURL(requestURL), err),
-			retrySameURL: true,
-		}
-	}
-	if response.StatusCode() != http.StatusOK {
-		status := response.StatusCode()
-		return nil, &requestError{
-			err:          fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
-			retrySameURL: status == http.StatusNotFound || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500,
-		}
-	}
-	return response.Body(), nil
+	w := trackWorker{app: app, referer: referer}
+	return w.fetchBody(ctx, kind, requestURL)
 }
 
 func chooseAlignedStart(videoSegments, audioSegments []*m3u8.MediaSegment) (int, int, time.Duration, bool) {

@@ -4,13 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"recd/config"
 )
+
+type trackDurations struct{ video, audio float64 }
 
 var finalizeMediaFiles = runFFmpegAndProbe
 
@@ -53,7 +57,7 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 		"video_size", videoSize,
 		"audio_size", audioSize,
 	)
-	if err := finalizeMediaFiles(app, username, videoPath, audioPath, partialPath); err != nil {
+	if err := finalizeMediaFiles(result.expected, videoPath, audioPath, partialPath); err != nil {
 		_ = os.Remove(partialPath)
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("finalize media: %w", err))
@@ -65,13 +69,16 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 		result.Err = errors.Join(result.Err, fmt.Errorf("validated partial output is empty"))
 		return
 	}
-	if err := os.Rename(partialPath, outputPath); err != nil {
+	outputPath, err = publishMedia(partialPath, outputPath)
+	if err != nil {
 		_ = os.Remove(partialPath)
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("publish output: %w", err))
 		return
 	}
 
+	result.Path = outputPath
+	_ = os.Remove(partialPath)
 	result.Filesize = fileSize(outputPath)
 	if result.Filesize == 0 {
 		result.Status = StatusError
@@ -82,7 +89,7 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 	removeTempFile(app, username, "audio", audioPath)
 }
 
-func runFFmpegAndProbe(_ *config.AppContext, _ string, videoPath, audioPath, outputPath string) error {
+func runFFmpegAndProbe(expected trackDurations, videoPath, audioPath, outputPath string) error {
 	merge := exec.Command(
 		"ffmpeg",
 		"-hide_banner",
@@ -106,14 +113,16 @@ func runFFmpegAndProbe(_ *config.AppContext, _ string, videoPath, audioPath, out
 		return fmt.Errorf("ffmpeg: %w", err)
 	}
 
-	return probeMediaFile(outputPath)
+	return checkDuration(outputPath, expected)
 }
 
-func probeMediaFile(path string) error {
+func probeMediaFile(path string) error { return checkDuration(path, trackDurations{}) }
+
+func checkDuration(path string, expected trackDurations) error {
 	probe := exec.Command(
 		"ffprobe",
 		"-v", "error",
-		"-show_entries", "stream=codec_type:format=duration",
+		"-show_entries", "stream=codec_type:stream_tags=DURATION:format=duration",
 		"-of", "json",
 		path,
 	)
@@ -123,6 +132,9 @@ func probeMediaFile(path string) error {
 	}
 	var metadata struct {
 		Streams []struct {
+			Tags struct {
+				Duration string `json:"DURATION"`
+			} `json:"tags"`
 			CodecType string `json:"codec_type"`
 		} `json:"streams"`
 		Format struct {
@@ -133,16 +145,66 @@ func probeMediaFile(path string) error {
 		return fmt.Errorf("decode ffprobe output: %w", err)
 	}
 	var video, audio bool
+	var ends trackDurations
 	for _, stream := range metadata.Streams {
+		want := expected.video
+		if stream.CodecType == "audio" {
+			want = expected.audio
+		}
+		if stream.Tags.Duration != "" {
+			var h, m int
+			var sec float64
+			if _, err := fmt.Sscanf(stream.Tags.Duration, "%d:%d:%f", &h, &m, &sec); err != nil {
+				return fmt.Errorf("invalid %s duration: %w", stream.CodecType, err)
+			}
+			end := float64(h*3600+m*60) + sec
+			switch stream.CodecType {
+			case "video":
+				ends.video = end
+			case "audio":
+				ends.audio = end
+			default:
+				continue
+			}
+			if end <= 0 || math.IsNaN(end) || math.IsInf(end, 0) || end+0.5 < want {
+				return fmt.Errorf("short %s track: %s, expected %.3fs", stream.CodecType, stream.Tags.Duration, want)
+			}
+		}
 		video = video || stream.CodecType == "video"
 		audio = audio || stream.CodecType == "audio"
 	}
 	if !video || !audio {
 		return fmt.Errorf("ffprobe found video=%t audio=%t", video, audio)
 	}
+	if ends.video > 0 && ends.audio > 0 && math.Abs(ends.video-ends.audio) > 2 {
+		return fmt.Errorf("unbalanced recording: video %.3fs audio %.3fs", ends.video, ends.audio)
+	}
 	duration, err := strconv.ParseFloat(metadata.Format.Duration, 64)
-	if err != nil || duration <= 0 {
+	if err != nil || duration <= 0 || duration+0.5 < max(expected.video, expected.audio) || math.IsNaN(duration) || math.IsInf(duration, 0) {
 		return fmt.Errorf("ffprobe returned invalid duration %q", metadata.Format.Duration)
+	}
+	// Stream copy can succeed even when a decoder cannot produce frames.
+	// Fully decode short files. Bound CPU cost for long recordings by checking
+	// the first and last two seconds, including both mapped streams.
+	if duration <= 30 {
+		return decodeWindow(path, 0, duration)
+	}
+	if err := decodeWindow(path, 0, 2); err != nil {
+		return err
+	}
+	return decodeWindow(path, duration-2, 2)
+}
+
+func decodeWindow(path string, start, length float64) error {
+	args := []string{"-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output_stream", "-err_detect", "explode", "-threads", "2"}
+	if start > 0 {
+		args = append(args, "-ss", fmt.Sprintf("%.6f", start))
+	}
+	args = append(args, "-i", path, "-t", fmt.Sprintf("%.6f", length), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")
+	cmd := exec.Command("ffmpeg", args...)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("decode at %.3fs: %w", start, err)
 	}
 	return nil
 }
@@ -164,4 +226,18 @@ func fileSize(path string) int64 {
 		return 0
 	}
 	return info.Size()
+}
+
+// Both paths are in the same directory. A hard link publishes a fully written
+// file atomically and fails if another session won the name during capture.
+func publishMedia(partial, preferred string) (string, error) {
+	path := preferred
+	for n := 1; n <= maxOutputPathTries; n++ {
+		err := os.Link(partial, path)
+		if !errors.Is(err, os.ErrExist) {
+			return path, err
+		}
+		path = fmt.Sprintf("%s_%d.mkv", strings.TrimSuffix(preferred, ".mkv"), n)
+	}
+	return "", fmt.Errorf("no free output path for %s", preferred)
 }

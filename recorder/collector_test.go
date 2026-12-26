@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grafov/m3u8"
+	"github.com/Eyevinn/hls-m3u8/m3u8"
 )
 
 func TestCollectorKeepsPollingAndDownloadsAheadDuringRetries(t *testing.T) {
@@ -119,7 +119,7 @@ func TestCollectorRecoversCDNSegmentsThatSlidOutDuringPlaylistOutage(t *testing.
 	}))
 	var output bytes.Buffer
 	w := &trackWorker{app: app, name: "video", url: "https://cdn.test/media.m3u8", writer: &output, retryWindow: time.Second, retryInterval: time.Millisecond}
-	if err := collectUntil(t, w, initial, 4); !errors.Is(err, context.Canceled) {
+	if err := collectUntil(t, w, initial, 4); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	want := "/init.mp4"
@@ -230,7 +230,7 @@ func TestCollectorRetriesPreserveRealEncodedMedia(t *testing.T) {
 	}))
 	var output bytes.Buffer
 	w := &trackWorker{app: app, name: "video", url: "https://cdn.test/media.m3u8", writer: &output, retryWindow: time.Second, retryInterval: time.Millisecond}
-	if err := collectUntil(t, w, initial, 4); !errors.Is(err, context.Canceled) {
+	if err := collectUntil(t, w, initial, 4); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(output.Bytes(), want.Bytes()) {

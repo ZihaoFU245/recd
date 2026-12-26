@@ -522,3 +522,17 @@ func roomDossierHTML(dossier config.RoomDossier) string {
 	escaped := strings.Trim(strconv.Quote(string(payload)), `"`)
 	return `<script>window.initialRoomDossier = "` + escaped + `";</script>`
 }
+
+func TestPublicRoomMissingURLIsIndeterminate(t *testing.T) {
+	ctx := testContext()
+	ctx.Resty.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return response(req, 200, "text/html", []byte(roomDossierHTML(config.RoomDossier{RoomStatus: "public", BroadcasterUsername: "live"}))), nil
+	}))
+	mon := New(ctx, []config.ChannelConfig{{Username: "live"}})
+	mon.recorders["live"] = runningRecorder{cancel: func() { t.Fatal("cancelled active recording") }}
+	status := mon.probeStreamStatus("live")
+	if status.err == nil {
+		t.Fatal("incomplete public dossier reported offline")
+	}
+	mon.handleStatus(status)
+}

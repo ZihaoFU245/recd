@@ -9,11 +9,12 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"recd/config"
 
-	"github.com/grafov/m3u8"
+	"github.com/Eyevinn/hls-m3u8/m3u8"
 )
 
 const (
@@ -31,10 +32,18 @@ type Recorder struct {
 	app       *config.AppContext
 	cfg       config.ChannelConfig
 	hlsSource string
+	latest    atomic.Pointer[string]
 }
 
 func New(app *config.AppContext, cfg config.ChannelConfig, hlsSource string) *Recorder {
 	return &Recorder{app: app, cfg: cfg, hlsSource: hlsSource}
+}
+
+// UpdateSource remembers the latest authorized public room probe for recovery.
+func (r *Recorder) UpdateSource(source string) {
+	if source != "" {
+		r.latest.Store(&source)
+	}
 }
 
 func (r *Recorder) Run(ctx context.Context) (result Result) {
@@ -102,11 +111,11 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 
 	referer := fmt.Sprintf("https://chaturbate.com/%s/", r.cfg.Username)
 	video := &trackWorker{
-		app: r.app, username: r.cfg.Username, name: "video",
+		owner: r, master: r.hlsSource, app: r.app, username: r.cfg.Username, name: "video",
 		url: videoURL, referer: referer, writer: videoFile,
 	}
 	audio := &trackWorker{
-		app: r.app, username: r.cfg.Username, name: "audio",
+		owner: r, master: r.hlsSource, app: r.app, username: r.cfg.Username, name: "audio",
 		url: audioURL, referer: referer, writer: audioFile,
 	}
 	r.app.Logger.Info("recording started",
@@ -116,7 +125,19 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 		"audio_tmp", audioPath,
 	)
 
-	result = r.capture(ctx, video, audio, result)
+	rot := &rotation{recorder: r, video: video, audio: audio, path: outputPath}
+	captureStart := time.Now()
+	result = r.capture(ctx, video, audio, result, rot)
+	captureTime := time.Since(captureStart)
+	videoFile, audioFile = video.writer.(*os.File), audio.writer.(*os.File)
+	videoPath, audioPath = videoFile.Name(), audioFile.Name()
+	result.Path, outputPath = rot.path, rot.path
+	result.expected = trackDurations{video.duration, audio.duration}
+	result.MediaDuration = durationFromSeconds(max(video.duration, audio.duration))
+	if err := rot.wait(); err != nil {
+		result.Status = StatusError
+		result.Err = errors.Join(result.Err, err)
+	}
 
 	if closeErr := errors.Join(videoFile.Close(), audioFile.Close()); closeErr != nil {
 		filesClosed = true
@@ -144,10 +165,13 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 		return result
 	}
 
+	mergeStart := time.Now()
 	finalizeRecording(r.app, r.cfg.Username, videoPath, audioPath, outputPath, &result)
 	r.app.Logger.Info("recording finished",
 		"username", r.cfg.Username,
 		"path", result.Path,
+		"media_duration", result.MediaDuration,
+		"capture_time", captureTime, "merge_time", time.Since(mergeStart),
 		"size", result.Filesize,
 		"duration", time.Since(started),
 		"status", result.Status,
@@ -159,7 +183,7 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 func (r *Recorder) capture(
 	ctx context.Context,
 	video, audio *trackWorker,
-	result Result,
+	result Result, rot *rotation,
 ) Result {
 	videoMedia, audioMedia, videoStart, audioStart, _, err := r.fetchAlignedInitialPlaylists(ctx, video, audio)
 	if err != nil {
@@ -172,15 +196,51 @@ func (r *Recorder) capture(
 	captureCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	events := make(chan trackEvent, 8)
+	video.rotate = r.cfg.MaxDuration > 0 || r.cfg.MaxFilesize > 0
+	audio.rotate = video.rotate
+	video.peer, audio.peer = audio, video
+	gates := make(map[string]chan struct{}, 2)
+	release := func(name string) {
+		if g := gates[name]; g != nil {
+			close(g)
+			delete(gates, name)
+		}
+	}
+	releaseBoth := func() { release("audio"); release("video") }
 	go video.run(captureCtx, videoMedia, videoStart, events, segmentPollInterval)
 	go audio.run(captureCtx, audioMedia, audioStart, events, segmentPollInterval)
 
 	active := 2
+	var drain <-chan time.Time
 	stopping := false
 	for active > 0 {
-		event := <-events
+		var event trackEvent
+		select {
+		case event = <-events:
+		case <-drain:
+			drain = nil
+			if ctx.Err() == nil && !stopping {
+				setRecordError(&result, &requestError{err: errors.New("only one track reached ENDLIST")})
+				stopping = true
+				cancel()
+			}
+			continue
+		}
+		if !event.done && event.err != nil {
+			if !stopping && ctx.Err() == nil {
+				setRecordError(&result, event.err)
+				cancel()
+				stopping = true
+			}
+			releaseBoth()
+			continue
+		}
 		if event.done {
+			if event.err == nil && active == 2 {
+				drain = time.After(minStallWindow)
+			}
 			active--
+			releaseBoth()
 			if event.err != nil && !stopping && ctx.Err() == nil {
 				setRecordError(&result, event.err)
 				cancel()
@@ -188,21 +248,54 @@ func (r *Recorder) capture(
 			}
 			continue
 		}
-		progress[event.progress.name] = *event.progress
-		if stopping {
+		state := event.progress
+		progress[state.name] = *state
+		if event.gate != nil {
+			gates[state.name] = event.gate
+			if active < 2 || stopping || ctx.Err() != nil {
+				releaseBoth()
+				continue
+			}
+			if len(gates) < 2 {
+				continue
+			}
+			v, a := progress["video"], progress["audio"]
+			// Keep the faster track within one fragment of its peer, even if a
+			// playlist returns a long batch after an outage.
+			if v.mediaEnd.IsZero() != a.mediaEnd.IsZero() {
+				if v.mediaEnd.IsZero() {
+					release("video")
+				} else {
+					release("audio")
+				}
+				continue
+			}
+			drift := v.mediaEnd.Sub(a.mediaEnd)
+			if drift > time.Second {
+				release("audio")
+				continue
+			}
+			if drift < -time.Second {
+				release("video")
+				continue
+			}
+			reason := StatusCompleted
+			if maxDurationReached(r.cfg.MaxDuration, progress) {
+				reason = StatusMaxDuration
+			} else if maxFilesizeReached(r.cfg.MaxFilesize, progress) {
+				reason = StatusMaxFilesize
+			}
+			if reason != StatusCompleted && v.duration > 0 && a.duration > 0 {
+				if err := rot.cut(reason); err != nil {
+					setRecordError(&result, err)
+					cancel()
+					stopping = true
+				}
+			}
+			releaseBoth()
 			continue
 		}
-
-		if maxDurationReached(r.cfg.MaxDuration, progress) {
-			result.Status = StatusMaxDuration
-			cancel()
-			stopping = true
-			continue
-		}
-		if maxFilesizeReached(r.cfg.MaxFilesize, progress) {
-			result.Status = StatusMaxFilesize
-			cancel()
-			stopping = true
+		if stopping || video.rotate {
 			continue
 		}
 		if drift, limit, exceeded := trackDrift(progress); exceeded {
@@ -212,6 +305,9 @@ func (r *Recorder) capture(
 			cancel()
 			stopping = true
 		}
+	}
+	if result.Err == nil && !video.mediaEnd.IsZero() && !audio.mediaEnd.IsZero() && video.mediaEnd.Sub(audio.mediaEnd).Abs() > 2*time.Second {
+		setRecordError(&result, &requestError{err: fmt.Errorf("final audio/video endpoints differ by %s", video.mediaEnd.Sub(audio.mediaEnd).Abs())})
 	}
 	return result
 }

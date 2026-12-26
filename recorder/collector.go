@@ -10,9 +10,10 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/grafov/m3u8"
+	"github.com/Eyevinn/hls-m3u8/m3u8"
 )
 
 const (
@@ -20,14 +21,28 @@ const (
 	maxPendingSegments = 256
 )
 
+// Shared across channels. The normal in-order path never reserves disk.
+var pendingBytes atomic.Int64
+
+const maxSpoolBytes = 256 << 20
+
 type segmentJob struct {
-	segment *m3u8.MediaSegment
-	path    string
-	started bool
-	ready   bool
+	segment                 *m3u8.MediaSegment
+	latestURL               atomic.Pointer[string]
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	guessed, started, ready bool
+	path                    string
+	body                    []byte
+	release                 chan struct{}
+	err                     error
+}
+type downloadResult struct {
+	job     *segmentJob
+	body    []byte
+	release chan struct{}
 	err     error
 }
-
 type playlistUpdate struct {
 	media *m3u8.MediaPlaylist
 	err   error
@@ -40,146 +55,58 @@ func (w *trackWorker) downloader() *trackWorker {
 	if window <= 0 {
 		window = minStallWindow
 	}
-	return &trackWorker{app: w.app, username: w.username, name: w.name,
-		url: w.url, referer: w.referer, retryWindow: window, retryInterval: w.retryInterval}
+	return &trackWorker{
+		app: w.app, username: w.username, name: w.name,
+		owner: w.owner, master: w.master, strictMedia: w.strictMedia,
+		url: w.url, referer: w.referer,
+		retryWindow: window, retryInterval: w.retryInterval,
+	}
 }
 
-// collect keeps discovering URLs during failed/slow downloads. Complete bodies
-// are spooled to disk and committed strictly in sequence; an unsuccessful body
-// can never advance the output cursor or displace the selected quality.
+// Downloaders lend their buffer until the coordinator writes it or spills it
+// to disk. Only out-of-order results need a temporary file.
+func (w *trackWorker) downloadLoop(ctx context.Context, jobs <-chan *segmentJob, finished chan<- downloadResult) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-jobs:
+			body, err := w.downloadSegment(job.ctx, job)
+			release := make(chan struct{})
+			finished <- downloadResult{job, body, release, err}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
 func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylist, start int, events chan<- trackEvent, poll time.Duration) (captureErr error) {
 	if w.retryWindow <= 0 {
 		w.retryWindow = minStallWindow
 	}
-	segments, err := playlistSegments(initial, start)
-	if err != nil {
-		return err
-	}
-	if len(segments) > 0 {
-		if err := w.writeInitMap(parent, segments[0].Map); err != nil {
-			return err
-		}
-	}
 	ctx, cancel := context.WithCancel(parent)
-	spool, err := os.MkdirTemp("", "recd-pending-*")
-	if err != nil {
-		cancel()
-		return fmt.Errorf("create segment spool: %w", err)
-	}
 	var workers sync.WaitGroup
-	defer func() { cancel(); workers.Wait(); os.RemoveAll(spool) }()
 	jobs := make(chan *segmentJob)
-	finished := make(chan *segmentJob, segmentDownloaders)
-	updates := make(chan playlistUpdate, 8)
-	for range segmentDownloaders {
-		d := w.downloader()
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case job := <-jobs:
-					segmentURL, err := resolveURL(d.url, job.segment.URI)
-					if err == nil {
-						var body []byte
-						body, err = d.downloadWithRetry(ctx, d.name+" segment", segmentURL)
-						if err == nil {
-							err = os.WriteFile(job.path, body, 0600)
-							if err != nil {
-								_ = os.Remove(job.path)
-							}
-						}
-					}
-					// Return a separate value: the coordinator may inspect jobs
-					// while a worker owns the download result.
-					result := segmentJob{segment: job.segment, path: job.path, err: err}
-					select {
-					case finished <- &result:
-					case <-ctx.Done():
-					}
-				}
-			}
-		}()
-	}
-	d := w.downloader()
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		for {
-			if waitFor(ctx, poll) != nil {
-				return
-			}
-			media, err := d.fetchPlaylist(ctx)
-			select {
-			case updates <- playlistUpdate{media, err}:
-			case <-ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-
+	finished := make(chan downloadResult, segmentDownloaders)
+	updates := make(chan playlistUpdate, 1)
 	pending := make(map[uint64]*segmentJob)
-	var next uint64
 	var newest *m3u8.MediaSegment
+	var next uint64
+	var spool string
+	var spooled int64
 	var gapSince time.Time
-	defer func() {
-		cancel()
-		workers.Wait()
-		// The result channel has room for all in-flight workers. Preserve the
-		// contiguous bodies that completed just as shutdown was requested.
-		for len(finished) > 0 {
-			result := <-finished
-			if job := pending[result.segment.SeqId]; job != nil {
-				job.ready, job.err = true, result.err
-			}
-		}
-		if errors.Is(captureErr, context.Canceled) || errors.Is(captureErr, context.DeadlineExceeded) {
-			for _, job := range pending {
-				if !job.ready && job.started {
-					if _, err := os.Stat(job.path); err == nil {
-						job.ready = true
-					}
-				}
-			}
-			for job := pending[next]; job != nil && job.ready && job.err == nil; job = pending[next] {
-				if job.segment.Discontinuity {
-					break
-				}
-				if job.segment.Map != nil {
-					initURL, _ := resolveURL(w.url, job.segment.Map.URI)
-					if initURL != w.initURL {
-						break
-					}
-				}
-				body, err := os.ReadFile(job.path)
-				if err != nil {
-					break
-				}
-				segmentURL, _ := resolveURL(w.url, job.segment.URI)
-				if err := w.appendSegment(job.segment, body, segmentURL); err != nil {
-					captureErr = err
-					break
-				}
-				delete(pending, next)
-				next++
-			}
-		}
-		if len(pending) > 0 {
-			w.app.Logger.Warn("recording stopped with unresolved segments", "username", w.username, "track", w.name, "next_sequence", next, "pending", len(pending), "error", captureErr)
-		}
-	}()
-	window := w.downloader().retryWindow
+	var gapSeq uint64
+	closed := initial.Closed
 	w.lastProgress = time.Now()
-	add := func(segment *m3u8.MediaSegment) error {
+	add := func(seg *m3u8.MediaSegment, guessed bool) error {
 		if len(pending) >= maxPendingSegments {
-			return fmt.Errorf("%s segment recovery backlog exceeded %d", w.name, maxPendingSegments)
+			return fmt.Errorf("%s recovery backlog exceeded %d", w.name, maxPendingSegments)
 		}
-		pending[segment.SeqId] = &segmentJob{segment: segment, path: filepath.Join(spool, strconv.FormatUint(segment.SeqId, 10))}
+		jobCtx, stop := context.WithCancel(ctx)
+		pending[seg.SeqId] = &segmentJob{segment: seg, ctx: jobCtx, cancel: stop, guessed: guessed}
 		return nil
 	}
 	ingest := func(media *m3u8.MediaPlaylist, start int) error {
@@ -187,102 +114,124 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 		if err != nil {
 			return err
 		}
-		w.targetDuration = media.TargetDuration
-		for _, segment := range segments {
-			if newest == nil {
-				next = segment.SeqId
-			}
-			if segment.SeqId < next {
-				continue
-			}
-			if _, exists := pending[segment.SeqId]; exists {
-				continue
-			}
-			if newest != nil && segment.SeqId > newest.SeqId+1 {
-				missing := segment.SeqId - newest.SeqId - 1
-				if missing > maxPendingSegments {
-					return &requestError{err: fmt.Errorf("%s unrecoverable sequence gap: %d missing segments", w.name, missing)}
+		w.targetDuration = float64(media.TargetDuration)
+		if len(segments) > 0 && w.haveLastSeq {
+			last := segments[len(segments)-1]
+			if last.SeqId < w.lastSeq {
+				if !last.ProgramDateTime.IsZero() && !w.mediaEnd.IsZero() && !last.ProgramDateTime.Before(w.mediaEnd) {
+					return &requestError{err: fmt.Errorf("%s media sequence moved backwards", w.name)}
 				}
-				w.app.Logger.Warn("HLS sequence gap; scheduling recovery", "username", w.username, "track", w.name, "first", newest.SeqId+1, "missing", missing)
-				for seq := newest.SeqId + 1; seq < segment.SeqId; seq++ {
-					if recovered := recoverSegment(newest, segment, seq); recovered != nil {
-						if err := add(recovered); err != nil {
+				return nil
+			}
+		}
+		for _, seg := range segments {
+			if newest == nil {
+				next = seg.SeqId
+				if w.haveLastSeq {
+					next = w.lastSeq + 1
+				}
+			}
+			if seg.SeqId < next {
+				continue
+			}
+			if old := pending[seg.SeqId]; old != nil {
+				if !old.guessed && (old.started || old.segment.URI == seg.URI) {
+					// Rotating signed URLs must not restart a slow but healthy transfer.
+					// A retry can use the newest URL within the original time budget.
+					sameMap := old.segment.Map == seg.Map || (old.segment.Map != nil && seg.Map != nil && *old.segment.Map == *seg.Map)
+					if old.started && !old.ready && sameMap && seg.URI != old.segment.URI && seg.ProgramDateTime.Equal(old.segment.ProgramDateTime) && seg.Duration == old.segment.Duration && !seg.Discontinuity {
+						if uri, e := resolveURL(w.url, seg.URI); e == nil {
+							old.latestURL.Store(&uri)
+						}
+					}
+					if seg.Discontinuity && !old.segment.Discontinuity {
+						return &requestError{err: fmt.Errorf("%s discontinuity at pending sequence %d", w.name, seg.SeqId)}
+					}
+					continue
+				}
+				old.cancel()
+				if old.path != "" {
+					n := fileSize(old.path)
+					spooled -= n
+					pendingBytes.Add(-n)
+					if err := os.Remove(old.path); err != nil {
+						return err
+					}
+				}
+				delete(pending, seg.SeqId)
+			}
+			if newest != nil && seg.SeqId > newest.SeqId+1 {
+				if seg.SeqId-newest.SeqId > maxPendingSegments {
+					return &requestError{err: fmt.Errorf("%s unrecoverable sequence gap", w.name)}
+				}
+				for seq := newest.SeqId + 1; seq < seg.SeqId; seq++ {
+					if recovered := recoverSegment(newest, seg, seq); recovered != nil {
+						if err := add(recovered, true); err != nil {
 							return err
 						}
 					}
 				}
 			}
-			if err := add(segment); err != nil {
+			if err := add(seg, false); err != nil {
 				return err
 			}
-			if newest == nil || segment.SeqId > newest.SeqId {
-				newest = segment
+			if newest == nil || seg.SeqId >= newest.SeqId {
+				newest = seg
 			}
 		}
-		// Detect timestamp-confirmed encoder resets without treating stale CDN
-		// windows as new streams. processSegments already implements this check.
-		if len(segments) > 0 && w.haveLastSeq && segments[len(segments)-1].SeqId < w.lastSeq {
-			return w.processSegments(ctx, segments)
+		closed = media.Closed
+		if closed && newest != nil && !newest.ProgramDateTime.IsZero() {
+			end := newest.ProgramDateTime.Add(durationFromSeconds(newest.Duration))
+			w.terminal.Store(&end)
 		}
 		return nil
 	}
-	if err := ingest(initial, start); err != nil {
-		return err
-	}
-	ticker := time.NewTicker(min(poll, 100*time.Millisecond))
-	defer ticker.Stop()
-	for {
-		// Commit only contiguous complete media, regardless of completion order.
-		for job := pending[next]; job != nil && job.ready; job = pending[next] {
-			if job.err != nil {
-				return fmt.Errorf("%s missing segment seq %d after retries: %w", w.name, next, job.err)
-			}
-			if job.segment.Discontinuity && w.haveLastSeq {
-				return &requestError{err: fmt.Errorf("%s discontinuity at sequence %d", w.name, next)}
-			}
-			if err := w.writeInitMap(ctx, job.segment.Map); err != nil {
-				return err
-			}
-			body, err := os.ReadFile(job.path)
-			if err != nil {
-				return fmt.Errorf("read recovered segment: %w", err)
-			}
-			segmentURL, _ := resolveURL(w.url, job.segment.URI)
-			if err := w.appendSegment(job.segment, body, segmentURL); err != nil {
-				return err
-			}
-			if err := os.Remove(job.path); err != nil {
-				return err
-			}
-			delete(pending, next)
-			next++
+	// No worker can have more than one outstanding result, even on cancellation.
+	accept := func(r downloadResult) error {
+		j := r.job
+		if pending[j.segment.SeqId] != j {
+			close(r.release)
+			return nil
 		}
-		w.recovering = len(pending) > 0
-		if err := w.sendProgress(ctx, events); err != nil {
+		j.ready, j.err = true, r.err
+		if j.segment.SeqId == next || ctx.Err() != nil {
+			j.body, j.release = r.body, r.release
+			return nil
+		}
+		defer close(r.release)
+		if r.err != nil {
+			return nil
+		}
+		if spooled+int64(len(r.body)) > 64<<20 {
+			return fmt.Errorf("%s recovery spool exceeds 64 MiB", w.name)
+		}
+		var err error
+		if spool == "" {
+			spool, err = os.MkdirTemp("", "recd-pending-*")
+			if err != nil {
+				return err
+			}
+		}
+		j.path = filepath.Join(spool, strconv.FormatUint(j.segment.SeqId, 10))
+		n := int64(len(r.body))
+		if pendingBytes.Add(n) > maxSpoolBytes {
+			pendingBytes.Add(-n)
+			return fmt.Errorf("shared recovery spool exceeds 256 MiB")
+		}
+		spooled += n
+		if err = os.WriteFile(j.path, r.body, 0600); err != nil {
 			return err
 		}
-		if newest != nil && next <= newest.SeqId && pending[next] == nil {
-			if gapSince.IsZero() {
-				gapSince = time.Now()
-			}
-			if time.Since(gapSince) >= window {
-				return &requestError{err: fmt.Errorf("%s missing segment seq %d: URI unavailable after recovery window", w.name, next)}
-			}
-		} else {
-			gapSince = time.Time{}
-		}
-		if len(pending) == 0 && time.Since(w.lastProgress) >= max(window, durationFromSeconds(3*w.targetDuration)) {
-			return &requestError{err: fmt.Errorf("%s playlist made no media progress for %s", w.name, window)}
-		}
-		// Select the earliest unscheduled job. A blocked job occupies at most
-		// one worker, leaving the other workers to rescue newer CDN objects.
+
+		return nil
+	}
+	// Keep discovering and downloading segments even while the supervisor
+	// holds the next write for A/V alignment or file rotation.
+	service := func(gate <-chan struct{}, timeout <-chan time.Time) (bool, error) {
 		var dispatch *segmentJob
-		if newest != nil {
-			for seq := next; seq <= newest.SeqId; seq++ {
-				if job := pending[seq]; job != nil && !job.started {
-					dispatch = job
-					break
-				}
+		for _, j := range pending {
+			if !j.started && (dispatch == nil || j.segment.SeqId < dispatch.segment.SeqId) {
+				dispatch = j
 			}
 		}
 		var queue chan *segmentJob
@@ -291,20 +240,174 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case queue <- dispatch:
 			dispatch.started = true
 		case result := <-finished:
-			job := pending[result.segment.SeqId]
-			job.err, job.ready = result.err, true
+			if err := accept(result); err != nil {
+				return false, err
+			}
 		case update := <-updates:
 			if update.err != nil {
-				return update.err
+				return false, update.err
 			}
 			if err := ingest(update.media, 0); err != nil {
+				return false, err
+			}
+		case <-gate:
+			return true, nil
+		case <-timeout:
+		}
+		return false, nil
+	}
+	commit := func() error {
+		for j := pending[next]; j != nil && j.ready; j = pending[next] {
+			if j.err != nil {
+				return fmt.Errorf("%s missing segment seq %d after retries: %w", w.name, next, j.err)
+			}
+			if j.segment.Discontinuity && w.haveLastSeq {
+				return &requestError{err: fmt.Errorf("%s discontinuity at sequence %d", w.name, next)}
+			}
+			if err := w.writeInitMap(ctx, j.segment.Map); err != nil {
 				return err
 			}
-		case <-ticker.C:
+			if w.rotate && ctx.Err() == nil {
+				gate := make(chan struct{})
+				events <- trackEvent{gate: gate, progress: &trackProgress{name: w.name, duration: w.duration, size: w.size, mediaEnd: w.mediaEnd}}
+				for {
+					released, err := service(gate, nil)
+					if err != nil {
+						// The supervisor owns the writers until it releases this gate.
+						// Wake it on failure even when the peer is still retrying.
+						if ctx.Err() == nil {
+							events <- trackEvent{err: err}
+						}
+						<-gate
+						return err
+					}
+					if released {
+						break
+					}
+				}
+				if pending[next] != j {
+					// An explicit descriptor replaced the guess during the wait.
+					if j.release != nil {
+						close(j.release)
+					}
+					continue
+				}
+			}
+			body := j.body
+			if j.path != "" {
+				var err error
+				body, err = os.ReadFile(j.path)
+				if err != nil {
+					return err
+				}
+				if err = os.Remove(j.path); err != nil {
+					return err
+				}
+				spooled -= int64(len(body))
+				pendingBytes.Add(-int64(len(body)))
+			}
+			uri, _ := resolveURL(w.url, j.segment.URI)
+			// A terminal playlist fixes the peer's last possible timestamp. This
+			// also applies to the cancellation drain and recordings without rotation.
+			if w.peer != nil {
+				if end := w.peer.terminal.Load(); end != nil {
+					start := j.segment.ProgramDateTime
+					if start.IsZero() {
+						start = w.mediaEnd
+					}
+					if start.Add(durationFromSeconds(j.segment.Duration)).After(end.Add(maxInitialAVOffset)) {
+						return &requestError{err: fmt.Errorf("%s sequence %d exceeds end of %s track", w.name, next, w.peer.name)}
+					}
+				}
+			}
+			if err := w.appendSegment(j.segment, body, uri); err != nil {
+				return err
+			}
+			if j.release != nil {
+				close(j.release)
+			}
+			j.cancel()
+			delete(pending, next)
+			next++
+		}
+		return nil
+	}
+	defer func() {
+		cancel()
+		workers.Wait()
+		if errors.Is(captureErr, context.Canceled) || errors.Is(captureErr, context.DeadlineExceeded) {
+			for len(finished) > 0 {
+				_ = accept(<-finished)
+			}
+			if err := commit(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				captureErr = err
+			}
+		}
+		if spool != "" {
+			_ = os.RemoveAll(spool)
+			pendingBytes.Add(-spooled)
+		}
+	}()
+	if err := ingest(initial, start); err != nil {
+		return err
+	}
+	if j := pending[next]; j != nil {
+		w.strictMedia = w.strictMedia || (w.owner != nil && j.segment.Map != nil)
+		if err := w.writeInitMap(ctx, j.segment.Map); err != nil {
+			return err
+		}
+	}
+	for range segmentDownloaders {
+		d := w.downloader()
+		workers.Go(func() { d.downloadLoop(ctx, jobs, finished) })
+	}
+	if !closed {
+		d := w.downloader()
+		workers.Go(func() { d.pollPlaylists(ctx, initial, updates, poll) })
+	}
+	timer := time.NewTimer(w.retryWindow)
+	defer timer.Stop()
+	var previous trackProgress
+	for {
+		if err := commit(); err != nil {
+			return err
+		}
+		w.recovering = len(pending) > 0
+		progress := trackProgress{w.name, w.duration, w.size, w.mediaEnd, w.targetDuration, w.recovering}
+		if progress != previous {
+			if err := w.sendProgress(ctx, events); err != nil {
+				return err
+			}
+			previous = progress
+		}
+		if closed && len(pending) == 0 {
+			return nil
+		}
+		var timeout <-chan time.Time
+		if pending[next] == nil {
+			deadline := w.lastProgress.Add(max(w.retryWindow, durationFromSeconds(3*w.targetDuration)))
+			if len(pending) > 0 {
+				if gapSince.IsZero() || gapSeq != next {
+					gapSince = time.Now()
+					gapSeq = next
+				}
+				deadline = gapSince.Add(w.retryWindow)
+			}
+			if time.Until(deadline) <= 0 {
+				if len(pending) > 0 {
+					return &requestError{err: fmt.Errorf("%s missing segment seq %d: URI unavailable after recovery window", w.name, next)}
+				}
+				return &requestError{err: fmt.Errorf("%s playlist made no media progress", w.name)}
+			}
+			timer.Reset(time.Until(deadline))
+			timeout = timer.C
+		}
+		if _, err := service(nil, timeout); err != nil {
+			return err
 		}
 	}
 }

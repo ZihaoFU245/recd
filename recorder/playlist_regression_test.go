@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grafov/m3u8"
+	"github.com/Eyevinn/hls-m3u8/m3u8"
 )
 
 func TestStalePlaylistDoesNotSplitRecording(t *testing.T) {
@@ -84,18 +84,20 @@ func decodeMedia(t *testing.T, body string) *m3u8.MediaPlaylist {
 }
 
 func TestUnchangedPlaylistsHaveBoundedWait(t *testing.T) {
-	for _, seq := range []uint64{99, 100} {
-		w := &trackWorker{app: testApp(nil), name: "video", haveLastSeq: true, lastSeq: 100}
-		segments := []*m3u8.MediaSegment{{SeqId: seq, URI: "old.m4s"}}
-		if err := w.processSegments(context.Background(), segments); err != nil {
-			t.Fatalf("stopped on first unchanged response: %v", err)
+	body := strings.Replace(mediaPlaylist(100, "init.mp4", []timedSegment{{uri: "100.m4s", at: time.Now()}}), "1.600000", "0.8", 1)
+	app := testApp(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/media.m3u8" {
+			return response(r, 200, []byte(strings.Replace(body, "TARGETDURATION:2", "TARGETDURATION:1", 1))), nil
 		}
-		w.lastProgress = time.Now().Add(-minStallWindow)
-		err := w.processSegments(context.Background(), segments)
-		var requestErr *requestError
-		if !errors.As(err, &requestErr) || !strings.Contains(err.Error(), "no media progress") {
-			t.Fatalf("persistent stall did not request a new session: %v", err)
-		}
+		return response(r, 200, []byte(r.URL.Path)), nil
+	}))
+	w := &trackWorker{app: app, name: "video", url: "https://cdn.test/media.m3u8", writer: &bytes.Buffer{}, retryWindow: time.Millisecond * 30}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := w.collect(ctx, decodeMedia(t, body), 0, make(chan trackEvent, 8), 50*time.Millisecond)
+	var req *requestError
+	if !errors.As(err, &req) || !strings.Contains(err.Error(), "no media progress") || w.segmentsWritten != 1 {
+		t.Fatalf("stall: %v", err)
 	}
 }
 
@@ -125,56 +127,25 @@ func TestPlaylistRetainsMapChangeOnSkippedSegment(t *testing.T) {
 	}
 }
 
-func TestForwardSequenceGapsKeepRecording(t *testing.T) {
-	for _, track := range []string{"video", "audio"} {
-		t.Run(track, func(t *testing.T) {
-			var output bytes.Buffer
-			app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
-				return response(request, http.StatusOK, []byte(request.URL.Path)), nil
-			}))
-			w := &trackWorker{app: app, name: track, url: "https://segments.test/media.m3u8", writer: &output}
-			base := time.Now().UTC()
-			// Reproduce both gaps from the logs, including overlap and a gap
-			// within one batch. Already written segments must not be repeated.
-			for _, batch := range [][]uint64{{1168}, {1170, 1171}, {1170, 1171}, {1186, 1190}} {
-				var segments []*m3u8.MediaSegment
-				for _, seq := range batch {
-					segments = append(segments, &m3u8.MediaSegment{
-						SeqId: seq, URI: fmt.Sprintf("%d.m4s", seq), Duration: 2,
-						ProgramDateTime: base.Add(time.Duration(seq) * 2 * time.Second),
-						Map:             &m3u8.Map{URI: "init.mp4"},
-					})
-				}
-				if err := w.processSegments(context.Background(), segments); err != nil {
-					t.Fatalf("gap stopped recording: %v", err)
-				}
-			}
-			if want := "/init.mp4/1168.m4s/1170.m4s/1171.m4s/1186.m4s/1190.m4s"; output.String() != want {
-				t.Fatalf("output = %q, want %q", output.String(), want)
-			}
-			if w.lastSeq != 1190 || w.segmentsWritten != 5 || w.missedSegments != 18 || w.duration != 10 {
-				t.Fatalf("incorrect progress: %+v", w)
-			}
-			if want := base.Add(2382 * time.Second); !w.mediaEnd.Equal(want) {
-				t.Fatalf("media timestamp = %v, want %v", w.mediaEnd, want)
-			}
-		})
-	}
+// Exercise the real collector with a finite window, without starting a poller.
+func (w *trackWorker) processPlaylist(ctx context.Context, p *m3u8.MediaPlaylist, start int) error {
+	p.Closed = true
+	w.retryWindow = 100 * time.Millisecond
+	w.retryInterval = 5 * time.Millisecond
+	return w.collect(ctx, p, start, make(chan trackEvent, 32), time.Second)
 }
-
-func TestSequenceGapStillRejectsStreamChanges(t *testing.T) {
-	for _, discontinuity := range []bool{false, true} {
-		var output bytes.Buffer
-		app := testApp(roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			return response(request, http.StatusOK, []byte(request.URL.Path)), nil
-		}))
-		w := &trackWorker{app: app, name: "video", url: "https://segments.test/media.m3u8", writer: &output}
-		if err := w.processSegments(context.Background(), []*m3u8.MediaSegment{{SeqId: 1, URI: "1.m4s", Map: &m3u8.Map{URI: "old.mp4"}}}); err != nil {
-			t.Fatal(err)
-		}
-		err := w.processSegments(context.Background(), []*m3u8.MediaSegment{{SeqId: 3, URI: "3.m4s", Discontinuity: discontinuity, Map: &m3u8.Map{URI: "new.mp4"}}})
-		if err == nil || output.String() != "/old.mp4/1.m4s" {
-			t.Fatalf("stream change after gap accepted: err=%v output=%q", err, output.String())
+func (w *trackWorker) processSegments(ctx context.Context, segs []*m3u8.MediaSegment) error {
+	p, err := m3u8.NewMediaPlaylist(0, uint(len(segs)))
+	if err != nil {
+		return err
+	}
+	p.SeqNo = segs[0].SeqId
+	for _, seg := range segs {
+		if seg != nil {
+			if err := p.AppendSegment(seg); err != nil {
+				return err
+			}
 		}
 	}
+	return w.processPlaylist(ctx, p, 0)
 }

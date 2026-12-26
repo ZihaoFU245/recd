@@ -44,8 +44,24 @@ func NewAppContext(logger *slog.Logger, headers map[string]string, enableHTTP3 b
 		http3Transport = &http3.Transport{}
 		client.SetTransport(http3Transport)
 	}
-	if headers != nil {
-		client.SetHeaders(headers)
+	// Only the browser identity is shared with media hosts.
+	for key, value := range headers {
+		if http.CanonicalHeaderKey(key) == "User-Agent" {
+			client.SetHeader("User-Agent", value)
+		}
+	}
+	client.GetClient().CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return http.ErrUseLastResponse
+		}
+		if req.URL.Scheme != "https" || req.URL.Host != "chaturbate.com" {
+			for key := range headers {
+				if http.CanonicalHeaderKey(key) != "User-Agent" {
+					req.Header.Del(key)
+				}
+			}
+		}
+		return nil
 	}
 	// An empty User-Agent in an extra-headers file must not erase the project
 	// default. Chaturbate can reject anonymous/non-browser probes, and the

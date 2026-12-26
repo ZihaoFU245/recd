@@ -26,6 +26,7 @@ const (
 )
 
 type runningRecorder struct {
+	worker  *recorder.Recorder
 	session uint64
 	cancel  context.CancelFunc
 }
@@ -145,35 +146,50 @@ func (m *Monitor) shutdown() {
 	m.wg.Wait()
 }
 
-// tick starts every due room-status probe. Probes are independent goroutines;
-// state is only changed when their result returns to Run's event loop.
+// Keep due probes in the schedule until an origin slot is available.
+// During a cooldown this avoids waking one waiting goroutine per room.
 func (m *Monitor) tick() {
 	now := time.Now()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.runCtx.Err() != nil {
+	m.roomRequestMu.Lock()
+	blocked := now.Before(m.room403Until) || now.Before(m.nextRoomRequest)
+	m.roomRequestMu.Unlock()
+	if blocked || m.runCtx.Err() != nil {
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var chosen string
+	var earliest time.Time
 	for username, due := range m.nextCheck {
 		if due.After(now) || m.checking[username] {
 			continue
 		}
-		if _, configured := m.configs[username]; !configured {
+		if _, ok := m.configs[username]; !ok {
 			delete(m.nextCheck, username)
 			continue
 		}
-		m.checking[username] = true
-		delete(m.nextCheck, username)
-		m.wg.Add(1)
-		go func(username string) {
-			defer m.wg.Done()
-			status := m.probeStreamStatus(username)
-			select {
-			case m.statusCh <- status:
-			case <-m.stopCh:
-			}
-		}(username)
+		// Give recovery probes a bounded head start without starving older work.
+		priority := due
+		if m.failures[username] > 0 {
+			priority = priority.Add(-statusRetryInterval)
+		}
+		if chosen == "" || priority.Before(earliest) {
+			chosen, earliest = username, priority
+		}
 	}
+	if chosen == "" {
+		return
+	}
+	m.ctx.Logger.Debug("room probe scheduled", "username", chosen, "overdue", now.Sub(m.nextCheck[chosen]))
+	m.checking[chosen] = true
+	delete(m.nextCheck, chosen)
+	m.wg.Go(func() {
+		status := m.probeStreamStatus(chosen)
+		select {
+		case m.statusCh <- status:
+		case <-m.stopCh:
+		}
+	})
 }
 
 func (m *Monitor) probeStreamStatus(username string) (status streamStatus) {
@@ -227,6 +243,9 @@ func (m *Monitor) handleStatus(status streamStatus) {
 	if _, recording := m.recorders[status.username]; !recording {
 		m.startRecorderLocked(status.username, status.hlsSource)
 	} else {
+		if w := m.recorders[status.username].worker; w != nil {
+			w.UpdateSource(status.hlsSource)
+		}
 		// A session that survives until its next live check is healthy enough to
 		// reset request-failure backoff.
 		m.failures[status.username] = 0
@@ -243,7 +262,7 @@ func (m *Monitor) startRecorderLocked(username, hlsSource string) {
 	session := m.nextSession
 	runCtx, cancel := context.WithCancel(m.runCtx)
 	worker := recorder.New(m.ctx, cfg, hlsSource)
-	m.recorders[username] = runningRecorder{session: session, cancel: cancel}
+	m.recorders[username] = runningRecorder{worker: worker, session: session, cancel: cancel}
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()

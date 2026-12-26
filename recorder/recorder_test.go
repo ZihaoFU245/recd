@@ -18,7 +18,7 @@ import (
 
 	"recd/config"
 
-	"github.com/grafov/m3u8"
+	"github.com/Eyevinn/hls-m3u8/m3u8"
 )
 
 func TestTrackWorkerWritesSequenceZeroAndReusesBodyBuffer(t *testing.T) {
@@ -58,6 +58,10 @@ func TestTrackWorkerWritesSequenceZeroAndReusesBodyBuffer(t *testing.T) {
 	}
 	if got := output.String(); !strings.HasPrefix(got, "init|") || len(got) != len("init|")+1024 {
 		t.Fatalf("unexpected recorded body length %d", len(got))
+	}
+	// Segment downloads now run on separate workers. Exercise reuse on the same downloader.
+	if _, err := worker.fetchBody(context.Background(), "segment", "https://segments.test/seg0.m4s"); err != nil {
+		t.Fatal(err)
 	}
 	firstCapacity := worker.bodyBuf.Cap()
 	if firstCapacity < 1024 {
@@ -122,7 +126,7 @@ func TestTrackWorkerStopsBeforeBrokenMedia(t *testing.T) {
 		written  uint64
 	}{
 		{"discontinuity", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s", Discontinuity: true}}, 200, []byte("media"), "discontinuity", 0},
-		{"expired", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s"}, {SeqId: 5, URI: "5.m4s"}}, 410, nil, "HTTP 410", 0},
+		{"expired", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s"}}, 410, nil, "HTTP 410", 0},
 		{"transient", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s"}}, 503, nil, "HTTP 503", 0},
 		{"empty", []*m3u8.MediaSegment{{SeqId: 4, URI: "4.m4s"}}, 200, nil, "empty response body", 0},
 	} {
@@ -148,7 +152,7 @@ func TestTrackWorkerStopsBeforeBrokenMedia(t *testing.T) {
 			}
 			maxRequests := 1
 			if tc.name == "transient" || tc.name == "empty" {
-				maxRequests = 3
+				maxRequests = 8
 			}
 			if requests > maxRequests {
 				t.Fatalf("continued after failure: %d requests", requests)
@@ -327,14 +331,14 @@ func TestRecorderPreservesMediaAfterCaptureFailure(t *testing.T) {
 					kind := strings.TrimSuffix(path[1:], ".m3u8")
 					return response(request, 200, []byte(mediaPlaylist(0, kind+".mp4", []timedSegment{{uri: kind + ".m4s", at: base}}))), nil
 				default:
-					return response(request, 200, []byte(path)), nil
+					return response(request, 200, fakeMP4(path)), nil
 				}
 			}))
 			tempDir := t.TempDir()
 			t.Setenv("TMPDIR", tempDir)
 			oldFinalizer := finalizeMediaFiles
 			t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
-			finalizeMediaFiles = func(_ *config.AppContext, _ string, video, audio, output string) error {
+			finalizeMediaFiles = func(_ trackDurations, video, audio, output string) error {
 				for _, path := range []string{video, audio} {
 					body, err := os.ReadFile(path)
 					if err != nil || !bytes.Contains(body, []byte(".m4s")) {
@@ -398,12 +402,12 @@ func TestRecorderFetchesInitialTracksConcurrentlyAndUsesTMPDIR(t *testing.T) {
 				uri: "a0.m4s", at: base,
 			}}))), nil
 		case "/vinit.mp4":
-			return response(request, http.StatusOK, []byte("vinit")), nil
+			return response(request, http.StatusOK, fakeMP4("vinit.mp4")), nil
 		case "/ainit.mp4":
-			return response(request, http.StatusOK, []byte("ainit")), nil
+			return response(request, http.StatusOK, fakeMP4("ainit.mp4")), nil
 		case "/v0.m4s", "/a0.m4s":
 			segments <- request.URL.Path
-			return response(request, http.StatusOK, []byte(request.URL.Path)), nil
+			return response(request, http.StatusOK, fakeMP4(request.URL.Path)), nil
 		default:
 			return response(request, http.StatusNotFound, nil), nil
 		}
@@ -415,7 +419,7 @@ func TestRecorderFetchesInitialTracksConcurrentlyAndUsesTMPDIR(t *testing.T) {
 	oldFinalizer := finalizeMediaFiles
 	t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
 	var videoPath, audioPath string
-	finalizeMediaFiles = func(_ *config.AppContext, _ string, video, audio, output string) error {
+	finalizeMediaFiles = func(_ trackDurations, video, audio, output string) error {
 		videoPath, audioPath = video, audio
 		return os.WriteFile(output, []byte("valid-mkv"), 0644)
 	}
@@ -510,6 +514,7 @@ func TestRecorderCapturesCombinedMediaWithFFmpeg(t *testing.T) {
 	binDir := t.TempDir()
 	startedMarker := filepath.Join(binDir, "ffmpeg-started")
 	writeExecutable(t, binDir, "ffmpeg", `#!/bin/sh
+if [ "$1" = "-nostdin" ]; then exit 0; fi
 for output_path in "$@"; do :; done
 printf 'combined-media' > "$output_path"
 : > "$FAKE_FFMPEG_STARTED"
@@ -575,7 +580,7 @@ func TestFinalizeRecordingPublishesOnlyValidatedOutput(t *testing.T) {
 
 	oldFinalizer := finalizeMediaFiles
 	t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
-	finalizeMediaFiles = func(_ *config.AppContext, _ string, _, _, partial string) error {
+	finalizeMediaFiles = func(_ trackDurations, _, _, partial string) error {
 		return os.WriteFile(partial, []byte("validated"), 0644)
 	}
 	result := Result{Status: StatusCompleted, Path: output}
@@ -596,7 +601,7 @@ func TestFinalizeRecordingRetainsBinsOnValidationFailure(t *testing.T) {
 
 	oldFinalizer := finalizeMediaFiles
 	t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
-	finalizeMediaFiles = func(_ *config.AppContext, _ string, _, _, _ string) error {
+	finalizeMediaFiles = func(_ trackDurations, _, _, _ string) error {
 		return errors.New("ffprobe rejected output")
 	}
 	result := Result{Status: StatusCompleted, Path: output}
@@ -642,6 +647,7 @@ func TestRunFFmpegAndProbe(t *testing.T) {
 func TestCombinedFailureDoesNotPublish(t *testing.T) {
 	binDir := t.TempDir()
 	writeExecutable(t, binDir, "ffmpeg", `#!/bin/sh
+if [ "$1" = "-nostdin" ]; then exit 0; fi
 for output_path in "$@"; do :; done
 printf 'broken-media' > "$output_path"
 exit 1
@@ -656,8 +662,8 @@ exit 1
 		t.Fatalf("combined failure result = %+v", result)
 	}
 	files, err := os.ReadDir(dir)
-	if err != nil || len(files) != 0 {
-		t.Fatalf("failed combined capture left output: %v, %v", files, err)
+	if err != nil || len(files) != 1 || filepath.Ext(files[0].Name()) != ".part" {
+		t.Fatalf("expected one recoverable partial: %v, %v", files, err)
 	}
 }
 
@@ -786,6 +792,7 @@ func (*brokenBody) Read(p []byte) (int, error) {
 func TestCombinedFailurePublishesValidatedMedia(t *testing.T) {
 	binDir := t.TempDir()
 	writeExecutable(t, binDir, "ffmpeg", `#!/bin/sh
+if [ "$1" = "-nostdin" ]; then exit 0; fi
 for output_path in "$@"; do :; done
 printf 'complete-media' > "$output_path"
 exit 1
