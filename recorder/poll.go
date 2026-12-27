@@ -78,7 +78,7 @@ func (w *trackWorker) pollPlaylists(ctx context.Context, last *m3u8.MediaPlaylis
 // source that selected the same rendition on the same origin.
 func (w *trackWorker) refreshedPlaylist(ctx context.Context, base string, cause error) *m3u8.MediaPlaylist {
 	var failure *requestError
-	if w.owner == nil || !errors.As(cause, &failure) || !failure.denied {
+	if w.owner == nil || !errors.As(cause, &failure) || (!failure.denied && !failure.missing) {
 		return nil
 	}
 	master := w.owner.latest.Load()
@@ -136,20 +136,24 @@ func (w *trackWorker) downloadSegment(ctx context.Context, job *segmentJob) ([]b
 	if err != nil {
 		return nil, err
 	}
-	body, err := w.downloadChecked(ctx, w.name+" segment", func() string {
+	check := func(data []byte) error { return validateMedia(data, false, w.strictMedia) }
+	replacement := func(url string) ([]byte, error) {
+		return w.downloadChecked(ctx, job, w.name+" segment", func() string { return url }, check)
+	}
+	body, err := w.downloadChecked(ctx, job, w.name+" segment", func() string {
 		if latest := job.latestURL.Load(); latest != nil {
 			uri = *latest
 		}
 		return uri
-	}, func(data []byte) error { return validateMedia(data, false, w.strictMedia) })
+	}, check)
 	if err == nil || seg.ProgramDateTime.IsZero() {
 		return body, err
 	}
 	// A signed link may have expired during the in-flight request.
 	// Try an already advertised replacement once before refreshing the master.
 	var failure *requestError
-	if latest := job.latestURL.Load(); latest != nil && *latest != uri && errors.As(err, &failure) && failure.denied {
-		return w.downloadWithRetry(ctx, w.name+" segment", *latest)
+	if latest := job.latestURL.Load(); latest != nil && *latest != uri && errors.As(err, &failure) && (failure.denied || failure.missing) {
+		return replacement(*latest)
 	}
 	refresh := w.downloader()
 	media := refresh.refreshedPlaylist(ctx, w.url, err)
@@ -163,7 +167,7 @@ func (w *trackWorker) downloadSegment(ctx context.Context, job *segmentJob) ([]b
 		}
 		next, e := resolveURL(refresh.url, alt.URI)
 		if e == nil && next != uri {
-			return w.downloadWithRetry(ctx, w.name+" segment", next)
+			return replacement(next)
 		}
 	}
 	return nil, err

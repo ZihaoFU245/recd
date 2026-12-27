@@ -29,6 +29,8 @@ const maxSpoolBytes = 256 << 20
 type segmentJob struct {
 	segment                 *m3u8.MediaSegment
 	latestURL               atomic.Pointer[string]
+	successor               atomic.Bool
+	retired                 atomic.Bool
 	ctx                     context.Context
 	cancel                  context.CancelFunc
 	guessed, started, ready bool
@@ -97,6 +99,7 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 	var next uint64
 	var spool string
 	var spooled int64
+	var downloaded, discarded uint64
 	var gapSince time.Time
 	var gapSeq uint64
 	closed := initial.Closed
@@ -115,6 +118,13 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 			return err
 		}
 		w.targetDuration = float64(media.TargetDuration)
+		if len(segments) > 0 {
+			for seq, j := range pending {
+				if seq < segments[0].SeqId {
+					j.retired.Store(true)
+				}
+			}
+		}
 		if len(segments) > 0 && w.haveLastSeq {
 			last := segments[len(segments)-1]
 			if last.SeqId < w.lastSeq {
@@ -194,6 +204,12 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 			return nil
 		}
 		j.ready, j.err = true, r.err
+		if r.err == nil {
+			downloaded++
+		}
+		if prev := pending[j.segment.SeqId-1]; r.err == nil && w.peer != nil && canBridge(prev, j) {
+			prev.successor.Store(true)
+		}
 		if j.segment.SeqId == next || ctx.Err() != nil {
 			j.body, j.release = r.body, r.release
 			return nil
@@ -260,9 +276,45 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 		}
 		return false, nil
 	}
+	discard := func(j *segmentJob) error {
+		discarded++
+		if j.path != "" {
+			n := fileSize(j.path)
+			if err := os.Remove(j.path); err != nil {
+				return err
+			}
+			spooled -= n
+			pendingBytes.Add(-n)
+		}
+		if j.release != nil {
+			close(j.release)
+		}
+		j.cancel()
+		delete(pending, next)
+		next++
+		return nil
+	}
 	commit := func() error {
 		for j := pending[next]; j != nil && j.ready; j = pending[next] {
 			if j.err != nil {
+				var failure *requestError
+				if w.peer != nil && errors.As(j.err, &failure) && failure.missing {
+					// A 410 may finish before the next in-flight download.
+					after := pending[next+1]
+					if after != nil && !after.ready && ctx.Err() == nil {
+						return nil
+					}
+					if !canBridge(j, after) {
+						return fmt.Errorf("%s missing segment seq %d without a continuous successor: %w", w.name, next, j.err)
+					}
+					w.app.Logger.Warn("missing fragment, retaining later media with original timestamps",
+						"username", w.username, "track", w.name, "sequence", next,
+						"duration", j.segment.Duration, "startup", !w.haveLastSeq, "error", j.err)
+					if err := discard(j); err != nil {
+						return err
+					}
+					continue
+				}
 				return fmt.Errorf("%s missing segment seq %d after retries: %w", w.name, next, j.err)
 			}
 			if j.segment.Discontinuity && w.haveLastSeq {
@@ -271,18 +323,18 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 			if err := w.writeInitMap(ctx, j.segment.Map); err != nil {
 				return err
 			}
-			if w.rotate && ctx.Err() == nil {
-				gate := make(chan struct{})
+			if (w.rotate || (w.peer != nil && !w.haveLastSeq)) && ctx.Err() == nil {
+				gate := &writeGate{release: make(chan struct{}), start: j.segment.ProgramDateTime}
 				events <- trackEvent{gate: gate, progress: &trackProgress{name: w.name, duration: w.duration, size: w.size, mediaEnd: w.mediaEnd}}
 				for {
-					released, err := service(gate, nil)
+					released, err := service(gate.release, nil)
 					if err != nil {
 						// The supervisor owns the writers until it releases this gate.
 						// Wake it on failure even when the peer is still retrying.
 						if ctx.Err() == nil {
 							events <- trackEvent{err: err}
 						}
-						<-gate
+						<-gate.release
 						return err
 					}
 					if released {
@@ -293,6 +345,12 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 					// An explicit descriptor replaced the guess during the wait.
 					if j.release != nil {
 						close(j.release)
+					}
+					continue
+				}
+				if gate.skip {
+					if err := discard(j); err != nil {
+						return err
 					}
 					continue
 				}
@@ -372,11 +430,19 @@ func (w *trackWorker) collect(parent context.Context, initial *m3u8.MediaPlaylis
 	timer := time.NewTimer(w.retryWindow)
 	defer timer.Stop()
 	var previous trackProgress
+	lastReport := time.Now()
 	for {
 		if err := commit(); err != nil {
 			return err
 		}
 		w.recovering = len(pending) > 0
+		if time.Since(lastReport) >= time.Minute {
+			w.app.Logger.Info("recording progress", "username", w.username, "track", w.name,
+				"duration", durationFromSeconds(w.duration), "bytes", w.size,
+				"committed", w.segmentsWritten, "pending", len(pending), "buffered_bytes", spooled,
+				"downloaded_total", downloaded, "skipped_total", discarded)
+			lastReport = time.Now()
+		}
 		progress := trackProgress{w.name, w.duration, w.size, w.mediaEnd, w.targetDuration, w.recovering}
 		if progress != previous {
 			if err := w.sendProgress(ctx, events); err != nil {
@@ -451,4 +517,16 @@ func recoverSegment(before, after *m3u8.MediaSegment, seq uint64) *m3u8.MediaSeg
 	copy.SeqId, copy.URI, copy.Duration, copy.Discontinuity = seq, a.String(), duration, false
 	copy.ProgramDateTime = before.ProgramDateTime.Add(durationFromSeconds(float64(seq-before.SeqId) * duration))
 	return &copy
+}
+
+// Only bridge a known hole between explicit, timed fragments of the same
+// fMP4 rendition. Never infer continuity from sequence numbers alone.
+func canBridge(before, after *segmentJob) bool {
+	if before == nil || after == nil || !after.ready || after.err != nil || before.guessed || after.guessed {
+		return false
+	}
+	a, b := before.segment, after.segment
+	return a.Map != nil && b.Map != nil && *a.Map == *b.Map && !a.Discontinuity && !b.Discontinuity &&
+		!a.ProgramDateTime.IsZero() && !b.ProgramDateTime.IsZero() &&
+		b.ProgramDateTime.Sub(a.ProgramDateTime.Add(durationFromSeconds(a.Duration))).Abs() < 100*time.Millisecond
 }

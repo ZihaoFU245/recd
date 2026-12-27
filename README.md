@@ -5,7 +5,7 @@ Use an output filesystem that supports hard links for atomic publication.
 If another recording claims the same name first, recd adds a numeric suffix.
 
 ```bash
-go build -o recd main.go
+make build
 
 ./recd --extra-headers=<Json file> config.json
 
@@ -60,7 +60,10 @@ On separate tracks the recorder uses blocking playlist reloads when advertised
 and falls back to ordinary polling. It drains completed playlists at ENDLIST.
 Four downloaders per track retry transport errors, malformed media playlists,
 incomplete MP4 boxes, HTTP 404/408/429 and server errors for up to 60 seconds
-during capture. Initialization and playlist responses are capped at 2 MiB,
+during capture. For a missing segment with a verified successor, the recorder
+stops after three HTTP 404 responses, or two if the segment has left the
+playlist. A newer public source can still supply a replacement URL.
+Initialization and playlist responses are capped at 2 MiB,
 media fragments at 16 MiB.
 
 In-order fragments go directly from a reusable buffer to the raw track.
@@ -83,10 +86,15 @@ reconstructed descriptors affect bookkeeping only; original fragment timestamps
 and encoded media remain untouched. Opaque or incompatible URLs are never guessed.
 
 If a missing URI returns in a later playlist, it is queued for recovery. Missing
-URIs that cannot be reconstructed have a 60-second recovery window. Permanently
-unavailable segments, exhausted retries, discontinuities, and changed
-initialization segments end the session with an explicit error; the monitor
-logs failed recording results at ERROR level and schedules a fresh session.
+URIs that cannot be reconstructed have a 60-second recovery window.
+
+For separate fragmented MP4 tracks, an isolated 404 or 410 can be bridged
+when the next advertised fragment has downloaded successfully, both program
+times are consecutive, and the initialization map is unchanged. At startup
+both tracks wait for a playable pair within one second of each other. During
+capture a missing fragment leaves a gap on the original timeline. Each gap
+is logged. Other unrecoverable failures end the session and trigger a fresh
+probe. Minute-by-minute progress logs include queued and skipped fragments.
 Recovery cannot restore footage already deleted by the upstream CDN.
 Stale or unchanged playlists are tolerated for at least 60 seconds without
 new media (or three target durations, whichever is longer). A backward sequence
@@ -102,10 +110,23 @@ hidden `.part` files in the output directory. Review retained files periodically
 **Verification**
 
 ```sh
-go test -race ./...
-go vet ./...
-go test ./recorder -run '^$' -bench SingleFragment -benchmem
+make test
+make test TEST_FLAGS='-run TestMuxPreservesSignedOffset -v'
+make check
+make bench
 ```
+
+Run `make` to build `./recd` or `make clean` to remove that binary.
+Before committing, run `make check`. It checks for FFmpeg and FFprobe,
+builds the binary, runs `go vet` and runs the full test suite with the race
+detector and test caching disabled. These targets do not contact live rooms.
+
+For each separate-track file, including rotated files, FFmpeg shifts both
+tracks by the same amount to preserve their relative start times. If the
+encoder clocks disagree with the signed playlist offset by more than one
+second, the recorder uses the program times of the first committed fragments.
+FFprobe rejects a merged offset differing from the intended offset by more
+than 2 ms.
 
 Before publication, FFprobe checks stream presence, duration and available
 Matroska track end times. FFmpeg decodes both streams in full for recordings

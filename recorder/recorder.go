@@ -132,7 +132,7 @@ func (r *Recorder) Run(ctx context.Context) (result Result) {
 	videoFile, audioFile = video.writer.(*os.File), audio.writer.(*os.File)
 	videoPath, audioPath = videoFile.Name(), audioFile.Name()
 	result.Path, outputPath = rot.path, rot.path
-	result.expected = trackDurations{video.duration, audio.duration}
+	result.expected = expectedTracks(video, audio)
 	result.MediaDuration = durationFromSeconds(max(video.duration, audio.duration))
 	if err := rot.wait(); err != nil {
 		result.Status = StatusError
@@ -199,10 +199,10 @@ func (r *Recorder) capture(
 	video.rotate = r.cfg.MaxDuration > 0 || r.cfg.MaxFilesize > 0
 	audio.rotate = video.rotate
 	video.peer, audio.peer = audio, video
-	gates := make(map[string]chan struct{}, 2)
+	gates := make(map[string]*writeGate, 2)
 	release := func(name string) {
 		if g := gates[name]; g != nil {
-			close(g)
+			close(g.release)
 			delete(gates, name)
 		}
 	}
@@ -260,6 +260,23 @@ func (r *Recorder) capture(
 				continue
 			}
 			v, a := progress["video"], progress["audio"]
+			if v.mediaEnd.IsZero() && a.mediaEnd.IsZero() {
+				// A failed startup fragment may have moved either candidate.
+				// Compare the actual downloaded pair before committing either.
+				delta := gates["audio"].start.Sub(gates["video"].start)
+				if delta.Abs() > maxInitialAVOffset {
+					early := "video"
+					if delta < 0 {
+						early = "audio"
+					}
+					r.app.Logger.Warn("advancing earlier track to recover startup alignment", "username", r.cfg.Username, "track", early, "audio_offset", delta)
+					gates[early].skip = true
+					release(early)
+				} else {
+					releaseBoth()
+				}
+				continue
+			}
 			// Keep the faster track within one fragment of its peer, even if a
 			// playlist returns a long batch after an outage.
 			if v.mediaEnd.IsZero() != a.mediaEnd.IsZero() {

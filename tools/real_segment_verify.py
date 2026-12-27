@@ -218,7 +218,7 @@ def ffprobe(path, repo, min_duration):
             "-v",
             "error",
             "-show_entries",
-            "stream=index,codec_type,codec_name:format=format_name,duration,size",
+            "stream=index,codec_type,codec_name,start_time:format=format_name,duration,size",
             "-of",
             "json",
             str(path),
@@ -256,6 +256,7 @@ def ffprobe(path, repo, min_duration):
 
     return {
         "duration_seconds": duration,
+        "audio_offset_ms": round(1000 * (float(audio[0]["start_time"]) - float(video[0]["start_time"])), 3),
         "size_bytes": actual_size,
         "format": media_format.get("format_name", ""),
         "video_codecs": [stream.get("codec_name", "") for stream in video],

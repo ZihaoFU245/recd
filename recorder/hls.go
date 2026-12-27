@@ -26,6 +26,7 @@ const maxResponseBodyBytes = 16 << 20
 type requestError struct {
 	err          error
 	retrySameURL bool
+	missing      bool
 	denied       bool
 }
 
@@ -56,6 +57,7 @@ type trackWorker struct {
 	haveInitHash    bool
 	duration        float64
 	size            int64
+	mediaStart      time.Time
 	mediaEnd        time.Time
 	targetDuration  float64
 	segmentsWritten uint64
@@ -74,8 +76,14 @@ type trackProgress struct {
 	recovering     bool
 }
 
+type writeGate struct {
+	release chan struct{}
+	start   time.Time
+	skip    bool
+}
+
 type trackEvent struct {
-	gate     chan struct{}
+	gate     *writeGate
 	progress *trackProgress
 	err      error
 	done     bool
@@ -187,7 +195,7 @@ func absInt(value int) int {
 
 func (w *trackWorker) fetchPlaylist(ctx context.Context) (*m3u8.MediaPlaylist, error) {
 	var media *m3u8.MediaPlaylist
-	_, err := w.downloadChecked(ctx, w.name+" playlist", func() string { return w.url }, func(body []byte) error {
+	_, err := w.downloadChecked(ctx, nil, w.name+" playlist", func() string { return w.url }, func(body []byte) error {
 		playlist, kind, err := m3u8.DecodeFrom(bytes.NewReader(body), true)
 		if err != nil {
 			return fmt.Errorf("parse %s playlist: %w", w.name, err)
@@ -277,6 +285,12 @@ func (w *trackWorker) appendSegment(segment *m3u8.MediaSegment, body []byte, seg
 	w.size += int64(len(body))
 	w.lastSeq = segment.SeqId
 	w.haveLastSeq = true
+	if w.segmentsWritten == 0 {
+		w.mediaStart = segment.ProgramDateTime
+		if w.mediaStart.IsZero() {
+			w.mediaStart = w.mediaEnd
+		}
+	}
 	w.segmentsWritten++
 	w.lastProgress = time.Now()
 	w.duration += segment.Duration
@@ -346,19 +360,22 @@ func (w *trackWorker) writeInitMap(ctx context.Context, initMap *m3u8.Map) error
 // Retry transient transport and server failures without discarding the session.
 // Collector workers use a bounded recovery window while discovery continues independently.
 func (w *trackWorker) downloadWithRetry(ctx context.Context, kind, requestURL string) ([]byte, error) {
-	return w.downloadChecked(ctx, kind, func() string { return requestURL }, func(body []byte) error {
+	return w.downloadChecked(ctx, nil, kind, func() string { return requestURL }, func(body []byte) error {
 		return validateMedia(body, strings.HasSuffix(kind, " init"), w.strictMedia)
 	})
 }
-func (w *trackWorker) downloadChecked(ctx context.Context, kind string, requestURL func() string, check func([]byte) error) ([]byte, error) {
+func (w *trackWorker) downloadChecked(ctx context.Context, job *segmentJob, kind string, requestURL func() string, check func([]byte) error) ([]byte, error) {
 	if w.retryWindow > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, w.retryWindow)
 		defer cancel()
 	}
 	var lastErr error
+	var missingURL string
+	consecutive404 := 0
 	for attempt := 0; ; attempt++ {
-		body, err := w.fetchBody(ctx, kind, requestURL())
+		url := requestURL()
+		body, err := w.fetchBody(ctx, kind, url)
 		if err == nil {
 			if err = check(body); err == nil {
 				if attempt > 0 {
@@ -375,6 +392,18 @@ func (w *trackWorker) downloadChecked(ctx context.Context, kind string, requestU
 		var requestErr *requestError
 		if (w.retryWindow == 0 && attempt >= 2) || !errors.As(err, &requestErr) || !requestErr.retrySameURL {
 			return nil, err
+		}
+		// Do not spend the full stall window retrying a missing fragment
+		// once the next complete fragment is already on disk.
+		if !requestErr.missing || url != missingURL {
+			consecutive404 = 0
+		}
+		if requestErr.missing && job != nil {
+			missingURL = url
+			consecutive404++
+			if job.successor.Load() && (consecutive404 >= 3 || (consecutive404 >= 2 && job.retired.Load())) {
+				return nil, err
+			}
 		}
 		interval := w.retryInterval
 		if interval <= 0 {
@@ -418,6 +447,7 @@ func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([
 		_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
 		return nil, &requestError{
 			err:          fmt.Errorf("%s GET %s: HTTP %d", kind, safeURL(requestURL), status),
+			missing:      status == http.StatusNotFound || status == http.StatusGone,
 			denied:       status == 401 || status == 403 || status == 410,
 			retrySameURL: status == http.StatusNotFound || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500,
 		}

@@ -10,11 +10,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"recd/config"
 )
 
-type trackDurations struct{ video, audio float64 }
+type trackDurations struct {
+	video, audio   float64
+	playlistOffset time.Duration
+	hasOffset      bool
+}
 
 var finalizeMediaFiles = runFFmpegAndProbe
 
@@ -52,6 +57,7 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 	}
 
 	app.Logger.Info("merging video and audio",
+		"playlist_audio_offset", result.expected.playlistOffset,
 		"username", username,
 		"output", outputPath,
 		"video_size", videoSize,
@@ -89,7 +95,47 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 	removeTempFile(app, username, "audio", audioPath)
 }
 
+func expectedTracks(v, a *trackWorker) trackDurations {
+	t := trackDurations{video: v.duration, audio: a.duration}
+	if !v.mediaStart.IsZero() && !a.mediaStart.IsZero() {
+		t.hasOffset = true
+		t.playlistOffset = a.mediaStart.Sub(v.mediaStart)
+	}
+	return t
+}
+
+// Probe presentation times, not decode times. The two fMP4 inputs normally
+// share an encoder clock even when their first complete fragments differ.
+func streamStart(path, selector string) (float64, error) {
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", selector, "-show_entries", "stream=start_time", "-of", "csv=p=0", path).Output()
+	if err != nil {
+		return 0, fmt.Errorf("probe %s start: %w", selector, err)
+	}
+	t, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil || math.IsNaN(t) || math.IsInf(t, 0) {
+		return 0, fmt.Errorf("invalid %s start %q", selector, out)
+	}
+	return t, nil
+}
+
+func formatSeconds(t float64) string { return strconv.FormatFloat(t, 'f', 6, 64) }
+
 func runFFmpegAndProbe(expected trackDurations, videoPath, audioPath, outputPath string) error {
+	video, err := streamStart(videoPath, "v:0")
+	if err != nil {
+		return err
+	}
+	audio, err := streamStart(audioPath, "a:0")
+	if err != nil {
+		return err
+	}
+	offset := audio - video
+	// Independent encoder epochs cannot use a shared origin. Anchor them
+	// to the first actually committed program times in this file instead.
+	if expected.hasOffset && math.Abs(offset-expected.playlistOffset.Seconds()) > maxInitialAVOffset.Seconds() {
+		offset = expected.playlistOffset.Seconds()
+	}
+	origin := video + min(0, offset)
 	merge := exec.Command(
 		"ffmpeg",
 		"-hide_banner",
@@ -97,10 +143,11 @@ func runFFmpegAndProbe(expected trackDurations, videoPath, audioPath, outputPath
 		"-xerror",
 		"-err_detect", "explode",
 		"-copyts",
-		"-start_at_zero",
 		"-i", videoPath,
 		"-err_detect", "explode",
+		"-itsoffset", formatSeconds(video+offset-audio),
 		"-i", audioPath,
+		"-output_ts_offset", formatSeconds(-origin),
 		"-map", "0:v:0",
 		"-map", "1:a:0",
 		"-c", "copy",
@@ -113,16 +160,20 @@ func runFFmpegAndProbe(expected trackDurations, videoPath, audioPath, outputPath
 		return fmt.Errorf("ffmpeg: %w", err)
 	}
 
-	return checkDuration(outputPath, expected)
+	return checkOffsetAndDuration(outputPath, expected, offset)
 }
 
 func probeMediaFile(path string) error { return checkDuration(path, trackDurations{}) }
 
 func checkDuration(path string, expected trackDurations) error {
+	return checkOffsetAndDuration(path, expected, math.NaN())
+}
+
+func checkOffsetAndDuration(path string, expected trackDurations, offset float64) error {
 	probe := exec.Command(
 		"ffprobe",
 		"-v", "error",
-		"-show_entries", "stream=codec_type:stream_tags=DURATION:format=duration",
+		"-show_entries", "stream=codec_type,start_time:stream_tags=DURATION:format=duration",
 		"-of", "json",
 		path,
 	)
@@ -135,6 +186,7 @@ func checkDuration(path string, expected trackDurations) error {
 			Tags struct {
 				Duration string `json:"DURATION"`
 			} `json:"tags"`
+			Start     string `json:"start_time"`
 			CodecType string `json:"codec_type"`
 		} `json:"streams"`
 		Format struct {
@@ -145,8 +197,24 @@ func checkDuration(path string, expected trackDurations) error {
 		return fmt.Errorf("decode ffprobe output: %w", err)
 	}
 	var video, audio bool
-	var ends trackDurations
+	var ends, starts trackDurations
 	for _, stream := range metadata.Streams {
+		if stream.CodecType != "audio" && stream.CodecType != "video" {
+			continue
+		}
+		start := 0.0
+		if !math.IsNaN(offset) {
+			var err error
+			start, err = strconv.ParseFloat(stream.Start, 64)
+			if err != nil || math.IsNaN(start) || math.IsInf(start, 0) {
+				return fmt.Errorf("invalid merged %s start %q", stream.CodecType, stream.Start)
+			}
+			if stream.CodecType == "audio" {
+				starts.audio = start
+			} else {
+				starts.video = start
+			}
+		}
 		want := expected.video
 		if stream.CodecType == "audio" {
 			want = expected.audio
@@ -166,7 +234,7 @@ func checkDuration(path string, expected trackDurations) error {
 			default:
 				continue
 			}
-			if end <= 0 || math.IsNaN(end) || math.IsInf(end, 0) || end+0.5 < want {
+			if end <= 0 || math.IsNaN(end) || math.IsInf(end, 0) || end-start+0.5 < want {
 				return fmt.Errorf("short %s track: %s, expected %.3fs", stream.CodecType, stream.Tags.Duration, want)
 			}
 		}
@@ -175,6 +243,10 @@ func checkDuration(path string, expected trackDurations) error {
 	}
 	if !video || !audio {
 		return fmt.Errorf("ffprobe found video=%t audio=%t", video, audio)
+	}
+	// Matroska rounds each track to milliseconds.
+	if !math.IsNaN(offset) && math.Abs(starts.audio-starts.video-offset) > 0.002 {
+		return fmt.Errorf("merged audio offset %.6fs, expected %.6fs", starts.audio-starts.video, offset)
 	}
 	if ends.video > 0 && ends.audio > 0 && math.Abs(ends.video-ends.audio) > 2 {
 		return fmt.Errorf("unbalanced recording: video %.3fs audio %.3fs", ends.video, ends.audio)

@@ -51,10 +51,11 @@ func (rot *rotation) cut(reason Status) error {
 		os.Remove(nv.Name())
 		return err
 	}
-	result := Result{expected: trackDurations{v.duration, a.duration}, Path: rot.path, Status: reason, MediaDuration: durationFromSeconds(max(v.duration, a.duration))}
+	result := Result{expected: expectedTracks(v, a), Path: rot.path, Status: reason, MediaDuration: durationFromSeconds(max(v.duration, a.duration))}
 	rot.path = next
 	for w, f := range map[*trackWorker]*os.File{v: nv, a: na} {
 		w.writer = f
+		w.mediaStart = time.Time{}
 		w.duration = 0
 		w.size = int64(len(w.initData))
 		w.segmentsWritten = 0
