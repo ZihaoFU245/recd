@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"recd/recorder"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"recd/config"
 	"recd/monitor"
@@ -21,6 +23,15 @@ func main() {
 	http3Enabled := flag.Bool("http3", false, "use HTTP/3 for all Resty requests (no HTTP/2 or HTTP/1.1 fallback)")
 	pidFile := flag.String("pid-file", "recd.pid", "path to PID file")
 	reload := flag.Bool("reload", false, "send SIGHUP to running recd process (reads --pid-file)")
+	limits := config.DefaultLimits()
+	flag.StringVar(&limits.WorkDir, "work-dir", limits.WorkDir, "private disk-backed directory for tracks and recovery")
+	flag.IntVar(&limits.Downloads, "max-downloads", limits.Downloads, "concurrent Go media requests")
+	flag.IntVar(&limits.Workers, "workers-per-track", limits.Workers, "download workers per track")
+	flag.IntVar(&limits.Finalizers, "max-finalizers", limits.Finalizers, "concurrent merges and validations")
+	flag.Int64Var(&limits.SpoolMiB, "max-spool-mib", limits.SpoolMiB, "shared pending storage in MiB")
+	flag.Int64Var(&limits.ReserveMiB, "min-free-mib", limits.ReserveMiB, "minimum free space in MiB")
+	flag.DurationVar(&limits.FinalizeTimeout, "finalize-timeout", limits.FinalizeTimeout, "deadline per merge and validation")
+	flag.DurationVar(&limits.ShutdownTimeout, "shutdown-timeout", limits.ShutdownTimeout, "time for pending finalizations on shutdown")
 	flag.Parse()
 
 	// --reload mode: send SIGHUP to the running process and exit.
@@ -69,20 +80,6 @@ func main() {
 
 	configPath := flag.Arg(0)
 
-	// Write PID file.
-	pidDir := filepath.Dir(*pidFile)
-	if pidDir != "." {
-		if err := os.MkdirAll(pidDir, 0755); err != nil {
-			logger.Error("failed to create pid file directory", "path", pidDir, "error", err)
-			os.Exit(1)
-		}
-	}
-	if err := os.WriteFile(*pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0644); err != nil {
-		logger.Error("failed to write pid file", "path", *pidFile, "error", err)
-		os.Exit(1)
-	}
-	defer os.Remove(*pidFile)
-
 	// Ensure the videos output directory exists.
 	if err := os.MkdirAll("videos", 0755); err != nil {
 		logger.Error("failed to create videos directory", "error", err)
@@ -123,15 +120,55 @@ func main() {
 	}()
 	logger.Info("HTTP client configured", "http3", *http3Enabled)
 
+	resources, err := config.NewResources(limits)
+	if err != nil {
+		logger.Error("resource configuration", "error", err)
+		os.Exit(1)
+	}
+	ctx.Resources = resources
+	workspace, err := recorder.OpenWorkspace(ctx)
+	if err != nil {
+		logger.Error("open recording workspace", "error", err)
+		os.Exit(1)
+	}
+	defer workspace.Close()
+	recovery, err := recorder.StartRecovery(ctx, workspace)
+	if err != nil {
+		logger.Error("read recording workspace", "error", err)
+		os.Exit(1)
+	}
+	// Write PID file.
+	pidDir := filepath.Dir(*pidFile)
+	if pidDir != "." {
+		if err := os.MkdirAll(pidDir, 0755); err != nil {
+			logger.Error("failed to create pid file directory", "path", pidDir, "error", err)
+			os.Exit(1)
+		}
+	}
+	if err := os.WriteFile(*pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0644); err != nil {
+		logger.Error("failed to write pid file", "path", *pidFile, "error", err)
+		os.Exit(1)
+	}
+	defer os.Remove(*pidFile)
+	defer func() { ctx.Abort(); <-recovery }()
+
+	metrics := time.NewTicker(time.Minute)
+	defer metrics.Stop()
+	lastReport := time.Now()
 	mon := monitor.New(ctx, targets)
-	go mon.Run()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	go mon.Run()
 
 	for {
 		var sig os.Signal
 		select {
+		case now := <-metrics.C:
+			ctx.Report(logger, now.Sub(lastReport))
+			lastReport = now
+			continue
 		case <-mon.Done():
 			logger.Error("monitor stopped unexpectedly")
 			return

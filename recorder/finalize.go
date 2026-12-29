@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,20 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 		return
 	}
 
+	if err := saveExpectations(videoPath, audioPath, result.expected); err != nil {
+		setRecordError(result, errors.Join(result.Err, fmt.Errorf("save track timing: %w", err)))
+		return
+	}
+	ctx, release, err := app.Finalize()
+	if err != nil {
+		setRecordError(result, errors.Join(result.Err, err))
+		return
+	}
+	defer release()
+	if err = app.CheckSpace(filepath.Dir(outputPath)); err != nil {
+		setRecordError(result, errors.Join(result.Err, err))
+		return
+	}
 	partial, err := os.CreateTemp(
 		filepath.Dir(outputPath),
 		"."+filepath.Base(outputPath)+".*.part",
@@ -49,8 +64,8 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 		return
 	}
 	partialPath := partial.Name()
+	defer os.Remove(partialPath)
 	if err := partial.Close(); err != nil {
-		_ = os.Remove(partialPath)
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("close partial output: %w", err))
 		return
@@ -63,28 +78,24 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 		"video_size", videoSize,
 		"audio_size", audioSize,
 	)
-	if err := finalizeMediaFiles(result.expected, videoPath, audioPath, partialPath); err != nil {
-		_ = os.Remove(partialPath)
+	if err := finalizeMediaFiles(ctx, result.expected, videoPath, audioPath, partialPath); err != nil {
 		result.Status = StatusError
-		result.Err = errors.Join(result.Err, fmt.Errorf("finalize media: %w", err))
+		result.Err = errors.Join(result.Err, fmt.Errorf("finalize media: %w", errors.Join(err, ctx.Err())))
 		return
 	}
 	if fileSize(partialPath) == 0 {
-		_ = os.Remove(partialPath)
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("validated partial output is empty"))
 		return
 	}
 	outputPath, err = publishMedia(partialPath, outputPath)
 	if err != nil {
-		_ = os.Remove(partialPath)
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("publish output: %w", err))
 		return
 	}
 
 	result.Path = outputPath
-	_ = os.Remove(partialPath)
 	result.Filesize = fileSize(outputPath)
 	if result.Filesize == 0 {
 		result.Status = StatusError
@@ -93,6 +104,7 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 	}
 	removeTempFile(app, username, "video", videoPath)
 	removeTempFile(app, username, "audio", audioPath)
+	cleanPair(videoPath, audioPath)
 }
 
 func expectedTracks(v, a *trackWorker) trackDurations {
@@ -106,8 +118,8 @@ func expectedTracks(v, a *trackWorker) trackDurations {
 
 // Probe presentation times, not decode times. The two fMP4 inputs normally
 // share an encoder clock even when their first complete fragments differ.
-func streamStart(path, selector string) (float64, error) {
-	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", selector, "-show_entries", "stream=start_time", "-of", "csv=p=0", path).Output()
+func streamStart(ctx context.Context, path, selector string) (float64, error) {
+	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", selector, "-show_entries", "stream=start_time", "-of", "csv=p=0", path).Output()
 	if err != nil {
 		return 0, fmt.Errorf("probe %s start: %w", selector, err)
 	}
@@ -120,12 +132,12 @@ func streamStart(path, selector string) (float64, error) {
 
 func formatSeconds(t float64) string { return strconv.FormatFloat(t, 'f', 6, 64) }
 
-func runFFmpegAndProbe(expected trackDurations, videoPath, audioPath, outputPath string) error {
-	video, err := streamStart(videoPath, "v:0")
+func runFFmpegAndProbe(ctx context.Context, expected trackDurations, videoPath, audioPath, outputPath string) error {
+	video, err := streamStart(ctx, videoPath, "v:0")
 	if err != nil {
 		return err
 	}
-	audio, err := streamStart(audioPath, "a:0")
+	audio, err := streamStart(ctx, audioPath, "a:0")
 	if err != nil {
 		return err
 	}
@@ -136,7 +148,7 @@ func runFFmpegAndProbe(expected trackDurations, videoPath, audioPath, outputPath
 		offset = expected.playlistOffset.Seconds()
 	}
 	origin := video + min(0, offset)
-	merge := exec.Command(
+	merge := exec.CommandContext(ctx,
 		"ffmpeg",
 		"-hide_banner",
 		"-loglevel", "warning",
@@ -160,17 +172,11 @@ func runFFmpegAndProbe(expected trackDurations, videoPath, audioPath, outputPath
 		return fmt.Errorf("ffmpeg: %w", err)
 	}
 
-	return checkOffsetAndDuration(outputPath, expected, offset)
+	return checkOffsetAndDuration(ctx, outputPath, expected, offset)
 }
 
-func probeMediaFile(path string) error { return checkDuration(path, trackDurations{}) }
-
-func checkDuration(path string, expected trackDurations) error {
-	return checkOffsetAndDuration(path, expected, math.NaN())
-}
-
-func checkOffsetAndDuration(path string, expected trackDurations, offset float64) error {
-	probe := exec.Command(
+func checkOffsetAndDuration(ctx context.Context, path string, expected trackDurations, offset float64) error {
+	probe := exec.CommandContext(ctx,
 		"ffprobe",
 		"-v", "error",
 		"-show_entries", "stream=codec_type,start_time:stream_tags=DURATION:format=duration",
@@ -259,21 +265,21 @@ func checkOffsetAndDuration(path string, expected trackDurations, offset float64
 	// Fully decode short files. Bound CPU cost for long recordings by checking
 	// the first and last two seconds, including both mapped streams.
 	if duration <= 30 {
-		return decodeWindow(path, 0, duration)
+		return decodeWindow(ctx, path, 0, duration)
 	}
-	if err := decodeWindow(path, 0, 2); err != nil {
+	if err := decodeWindow(ctx, path, 0, 2); err != nil {
 		return err
 	}
-	return decodeWindow(path, duration-2, 2)
+	return decodeWindow(ctx, path, duration-2, 2)
 }
 
-func decodeWindow(path string, start, length float64) error {
+func decodeWindow(ctx context.Context, path string, start, length float64) error {
 	args := []string{"-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output_stream", "-err_detect", "explode", "-threads", "2"}
 	if start > 0 {
 		args = append(args, "-ss", fmt.Sprintf("%.6f", start))
 	}
 	args = append(args, "-i", path, "-t", fmt.Sprintf("%.6f", length), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")
-	cmd := exec.Command("ffmpeg", args...)
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("decode at %.3fs: %w", start, err)

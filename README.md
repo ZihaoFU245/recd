@@ -47,6 +47,47 @@ default. Other extra headers, including cookies, are scoped to room requests.
 They are excluded from media requests and FFmpeg arguments. Room-page probes are paced across channels and temporarily pause after
 an HTTP 403 to avoid amplifying an upstream anti-bot or rate-limit response.
 
+**Process-wide resource limits**
+
+The channel JSON is unchanged. Set these flags at startup. SIGHUP reloads
+channel settings only.
+
+| Flag | Default | Scope |
+|---|---:|---|
+| `--work-dir` | `videos/.working` | Raw tracks, recovery manifests and out-of-order fragments |
+| `--workers-per-track` | 4 | Concurrent fragment workers on each separate track |
+| `--max-downloads` | 64 | Shared active Go segment and initialization requests |
+| `--max-finalizers` | 2 | Concurrent merge and validation jobs, including startup recovery |
+| `--max-spool-mib` | 256 | Shared storage limit for out-of-order fragments |
+| `--min-free-mib` | 1024 | Free space threshold for starting work and continuing capture |
+| `--finalize-timeout` | 10m | Deadline per job after admission, including probes and decoding |
+| `--shutdown-timeout` | 15m | Grace period for queued and active finalizations at shutdown |
+
+Use a private disk-backed work directory owned by the daemon user. Only one
+daemon may lock it. Group or other write access is rejected. Choose a directory
+with enough space for every active recording, including overlapping rotations.
+The free space check is a threshold, not a reservation. An in-progress write or
+merge can cross it. A size or duration limit bounds the usual raw track size.
+
+On startup the daemon snapshots existing `session-*` directories before new
+recorders start. A background worker retries complete nonempty pairs with a
+valid manifest using the usual merge and validation checks. Successful publication
+removes the raw pair. Incomplete or invalid recordings stay available for manual
+inspection. The manifest contains the channel and absolute destination. Timing
+metadata is saved before merging when available. A crash during capture can
+leave a truncated fragment or missing timing metadata. Review stale
+`recd-pending-*` directories and combined-stream partials manually with the daemon stopped.
+
+Playlist and room requests run independently of segment slots. Combined-stream
+FFmpeg capture processes also run separately from the Go download limit.
+Once per minute the daemon logs active sessions, transfers, queued and active
+finalizers, pending fragments, spool bytes, workspace free space, heap size and
+goroutine count. Segment, retry and skip counts are cumulative for the Go
+collector. Throughput and peak scheduling delay and track drift cover the last
+interval. Drift measures the latest reported track endpoints and may include
+one track reporting a fragment before the other. Room probes are paced at
+most twice per second across all channels.
+
 **Recording limits and buffering**
 
 Set `max_duration` in minutes and `max_filesize` in bytes. Zero disables a
@@ -58,7 +99,7 @@ file size, and start a new session after a limit.
 
 On separate tracks the recorder uses blocking playlist reloads when advertised
 and falls back to ordinary polling. It drains completed playlists at ENDLIST.
-Four downloaders per track retry transport errors, malformed media playlists,
+By default, four downloaders per track retry transport errors, malformed media playlists,
 incomplete MP4 boxes, HTTP 404/408/429 and server errors for up to 60 seconds
 during capture. For a missing segment with a verified successor, the recorder
 stops after three HTTP 404 responses, or two if the segment has left the
@@ -67,8 +108,8 @@ Initialization and playlist responses are capped at 2 MiB,
 media fragments at 16 MiB.
 
 In-order fragments go directly from a reusable buffer to the raw track.
-Out-of-order fragments wait in `TMPDIR` with a 256-segment queue per track.
-The recovery spool is capped at 64 MiB per track and 256 MiB across channels.
+Out-of-order fragments wait in the working directory with a 256-segment queue per track.
+The recovery spool is capped at 64 MiB per track and, by default, 256 MiB across channels.
 These caps exclude the raw tracks, output files and retained recovery files.
 Allow enough space for both raw tracks and the merged recording.
 
@@ -104,10 +145,30 @@ segments are skipped during initial audio/video alignment.
 Complete media collected before a failure is still merged and validated, and
 published when validation succeeds. The original error remains in the logs
 and drives retry scheduling. If merging or validation fails, raw tracks remain
-in `TMPDIR` for recovery. Combined captures that fail validation retain nonempty
+in the working directory for recovery. Combined captures that fail validation retain nonempty
 hidden `.part` files in the output directory. Review retained files periodically.
 
 **Verification**
+
+Run `go test ./recorder -run '^$' -bench ConcurrentChannels -benchmem -benchtime=30s`
+for a synthetic load of 16 simultaneous track collectors with eight shared
+download slots. This benchmark uses a simulated HTTP transport. Its allocation
+counts cover a batch and its throughput excludes real network and mux costs.
+
+For an opt-in live test, use a fresh directory containing a producer's
+`master.m3u8`, `video.m3u8` and `audio.m3u8`. Start the test just before
+the producer. Use separate fMP4 tracks with program date times, atomic playlist
+updates, and an ENDLIST after 25–60 seconds. Use absolute paths.
+
+```sh
+RECD_LIVE_DIR=/path/to/hls RECD_LIVE_OUTPUT=/path/to/inspection \
+  go test -race -count=1 -run '^TestLiveHLS$' -v ./recorder
+```
+
+The test serves the input directory on loopback. Two recorders start together.
+One stops after ten seconds. The other saves a validated MKV to the inspection
+directory. Ordinary tests do not require a live feed.
+
 
 ```sh
 make test

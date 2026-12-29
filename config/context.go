@@ -18,6 +18,7 @@ const (
 )
 
 type AppContext struct {
+	*Resources
 	Resty   *resty.Client
 	Logger  *slog.Logger
 	Headers map[string]string
@@ -69,7 +70,9 @@ func NewAppContext(logger *slog.Logger, headers map[string]string, enableHTTP3 b
 	if client.Header.Get("User-Agent") == "" {
 		client.SetHeader("User-Agent", DefaultUserAgent)
 	}
+	resources, _ := NewResources(DefaultLimits())
 	return &AppContext{
+		Resources:      resources,
 		Resty:          client,
 		Logger:         logger,
 		Headers:        headers,
@@ -86,6 +89,7 @@ func (c *AppContext) CloseIdleConnections() {
 // Close releases resources owned by the configured HTTP transport.
 func (c *AppContext) Close() error {
 	c.closeOnce.Do(func() {
+		c.Abort()
 		c.CloseIdleConnections()
 		if c.http3Transport != nil {
 			c.closeErr = c.http3Transport.Close()

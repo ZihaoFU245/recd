@@ -36,10 +36,10 @@ func TestMuxPreservesSignedOffset(t *testing.T) {
 		t.Fatalf("%v %s", err, out)
 	}
 	independent := filepath.Join(dir, "independent.mkv")
-	if err := runFFmpegAndProbe(trackDurations{hasOffset: true, playlistOffset: -195 * time.Millisecond}, video, reset, independent); err != nil {
+	if err := runFFmpegAndProbe(t.Context(), trackDurations{hasOffset: true, playlistOffset: -195 * time.Millisecond}, video, reset, independent); err != nil {
 		t.Fatal(err)
 	}
-	if start, err := streamStart(independent, "v:0"); err != nil || math.Abs(start-0.195) > 0.002 {
+	if start, err := streamStart(t.Context(), independent, "v:0"); err != nil || math.Abs(start-0.195) > 0.002 {
 		t.Fatalf("independent clock video start %.6f: %v", start, err)
 	}
 	for _, reverse := range []bool{false, true} {
@@ -50,11 +50,11 @@ func TestMuxPreservesSignedOffset(t *testing.T) {
 				t.Fatalf("%v %s", err, out)
 			}
 		}
-		vt, err := streamStart(v, "v:0")
+		vt, err := streamStart(t.Context(), v, "v:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		at, err := streamStart(a, "a:0")
+		at, err := streamStart(t.Context(), a, "a:0")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,21 +62,21 @@ func TestMuxPreservesSignedOffset(t *testing.T) {
 			t.Fatalf("bad input offset: %f", at-vt)
 		}
 		path := filepath.Join(dir, fmt.Sprintf("out-%t.mkv", reverse))
-		if err := runFFmpegAndProbe(trackDurations{video: 2, audio: 2}, v, a, path); err != nil {
+		if err := runFFmpegAndProbe(t.Context(), trackDurations{video: 2, audio: 2}, v, a, path); err != nil {
 			t.Fatal(err)
 		}
-		ov, err := streamStart(path, "v:0")
+		ov, err := streamStart(t.Context(), path, "v:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		oa, err := streamStart(path, "a:0")
+		oa, err := streamStart(t.Context(), path, "a:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if math.Abs(oa-ov-(at-vt)) > 0.002 || math.Abs(min(ov, oa)) > 0.002 {
 			t.Fatalf("input %f/%f output %f/%f", vt, at, ov, oa)
 		}
-		if err := checkOffsetAndDuration(path, trackDurations{}, 0); err == nil {
+		if err := checkOffsetAndDuration(t.Context(), path, trackDurations{}, 0); err == nil {
 			t.Fatal("missed offset mismatch")
 		}
 	}
@@ -94,9 +94,15 @@ func TestMissingAudioKeepsTimedSuccessors(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	for _, tc := range []struct{ missing, status, attempts int }{{8, 404, 3}, {9, 404, 3}, {8, 410, 1}} {
+	for _, tc := range []struct{ missing, status, attempts, workers int }{
+		{8, 404, 3, 4},
+		{9, 404, 3, 4},
+		{8, 410, 1, 4},
+		{8, 410, 1, 1},
+		{9, 410, 1, 1},
+	} {
 		missing := tc.missing
-		t.Run(fmt.Sprintf("seq%d-http%d", missing, tc.status), func(t *testing.T) {
+		t.Run(fmt.Sprintf("seq%d-http%d/workers%d", missing, tc.status, tc.workers), func(t *testing.T) {
 			base := time.Now().UTC()
 			var failures atomic.Int32
 			app := testApp(roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -137,6 +143,7 @@ func TestMissingAudioKeepsTimedSuccessors(t *testing.T) {
 				}
 				return response(r, 200, data), nil
 			}))
+			app.Workers = tc.workers
 			ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 			defer cancel()
 			result := New(app, config.ChannelConfig{Username: "gap", Pattern: filepath.Join(t.TempDir(), "{{.Username}}")}, "https://cdn.test/master.m3u8").Run(ctx)

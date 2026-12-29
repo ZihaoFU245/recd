@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +30,10 @@ func (r *Recorder) recordCombinedStream(
 	started time.Time,
 	result Result,
 ) Result {
+	if err := r.app.CheckSpace(filepath.Dir(outputPath)); err != nil {
+		setRecordError(&result, err)
+		return result
+	}
 	partial, err := os.CreateTemp(
 		filepath.Dir(outputPath),
 		"."+filepath.Base(outputPath)+".*.part",
@@ -61,6 +66,7 @@ func (r *Recorder) recordCombinedStream(
 		"-loglevel", "warning",
 		"-xerror",
 		"-err_detect", "explode",
+		"-rw_timeout", "15000000",
 		"-user_agent", userAgent,
 		"-referer", referer,
 		"-i", streamURL,
@@ -131,6 +137,8 @@ func (r *Recorder) recordCombinedStream(
 		defer sizeTicker.Stop()
 	}
 
+	spaceTicker := time.NewTicker(5 * time.Second)
+	defer spaceTicker.Stop()
 capturing:
 	for {
 		select {
@@ -157,6 +165,11 @@ capturing:
 			}
 			break capturing
 
+		case <-spaceTicker.C:
+			if err := r.app.CheckSpace(filepath.Dir(outputPath)); err != nil {
+				setRecordError(&result, errors.Join(err, stopFFmpeg()))
+				break capturing
+			}
 		case <-checkSize:
 			if fileSize(partialPath) >= r.cfg.MaxFilesize {
 				result.Status = StatusMaxFilesize
@@ -168,7 +181,7 @@ capturing:
 		}
 	}
 
-	if err := probeMediaFile(partialPath); err != nil {
+	if err := r.validateCombined(partialPath); err != nil {
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("validate combined media: %w", err))
 		if fileSize(partialPath) > 0 {
@@ -205,4 +218,13 @@ capturing:
 		"error", result.Err,
 	)
 	return result
+}
+
+func (r *Recorder) validateCombined(path string) error {
+	ctx, release, err := r.app.Finalize()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return checkOffsetAndDuration(ctx, path, trackDurations{}, math.NaN())
 }

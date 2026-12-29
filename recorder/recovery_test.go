@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -113,7 +114,7 @@ func TestRotationPreservesEveryFragment(t *testing.T) {
 	old := finalizeMediaFiles
 	defer func() { finalizeMediaFiles = old }()
 	var merges atomic.Int32
-	finalizeMediaFiles = func(_ trackDurations, v, a, path string) error {
+	finalizeMediaFiles = func(_ context.Context, _ trackDurations, v, a, path string) error {
 		n := string(rune('0' + merges.Add(1)))
 		for k, f := range map[string]string{"v": v, "a": a} {
 			body, err := os.ReadFile(f)
@@ -366,7 +367,7 @@ func TestRejectUndecodableVideoWithIntactMetadata(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	if err := probeMediaFile(path); err != nil {
+	if err := checkOffsetAndDuration(t.Context(), path, trackDurations{}, math.NaN()); err != nil {
 		t.Fatal(err)
 	}
 	// Destroy one MPEG-4 picture start code while preserving the Matroska
@@ -383,7 +384,7 @@ func TestRejectUndecodableVideoWithIntactMetadata(t *testing.T) {
 	if err = os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = probeMediaFile(path); err == nil || !strings.Contains(err.Error(), "decode at") {
+	if err = checkOffsetAndDuration(t.Context(), path, trackDurations{}, math.NaN()); err == nil || !strings.Contains(err.Error(), "decode at") {
 		t.Fatalf("damaged video passed metadata checks without decoder failure: %v", err)
 	}
 }

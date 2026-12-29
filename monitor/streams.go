@@ -34,6 +34,7 @@ func (m *Monitor) checkStreamStatus(parent context.Context, username string) (bo
 	url := fmt.Sprintf("https://chaturbate.com/%s/", username)
 	resp, err := m.ctx.Resty.R().
 		SetContext(reqCtx).
+		SetResponseBodyLimit(4<<20).
 		SetHeaders(m.ctx.Headers).
 		SetHeader("User-Agent", m.ctx.Resty.Header.Get("User-Agent")).
 		SetHeaders(map[string]string{

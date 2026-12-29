@@ -41,14 +41,8 @@ func (rot *rotation) cut(reason Status) error {
 	}
 	v, a := rot.video, rot.audio
 	oldV, oldA := v.writer.(*os.File), a.writer.(*os.File)
-	nv, err := newTrack("video", v.initData)
+	nv, na, err := r.newPair(next, v.initData, a.initData)
 	if err != nil {
-		return err
-	}
-	na, err := newTrack("audio", a.initData)
-	if err != nil {
-		nv.Close()
-		os.Remove(nv.Name())
 		return err
 	}
 	result := Result{expected: expectedTracks(v, a), Path: rot.path, Status: reason, MediaDuration: durationFromSeconds(max(v.duration, a.duration))}
@@ -63,27 +57,18 @@ func (rot *rotation) cut(reason Status) error {
 	done := make(chan Result, 1)
 	rot.merging = done
 	go func() {
-		start := time.Now()
-		if err := errors.Join(oldV.Close(), oldA.Close()); err != nil {
-			result.Err = fmt.Errorf("closing rotated tracks %s and %s: %w", oldV.Name(), oldA.Name(), err)
-		} else {
-			finalizeRecording(r.app, r.cfg.Username, oldV.Name(), oldA.Name(), result.Path, &result)
+		if failure := guardWorker(func() {
+			start := time.Now()
+			if err := errors.Join(oldV.Close(), oldA.Close()); err != nil {
+				result.Err = fmt.Errorf("closing rotated tracks %s and %s: %w", oldV.Name(), oldA.Name(), err)
+			} else {
+				finalizeRecording(r.app, r.cfg.Username, oldV.Name(), oldA.Name(), result.Path, &result)
+			}
+			r.app.Logger.Info("recording rotated", "username", r.cfg.Username, "path", result.Path, "status", result.Status, "media_duration", result.MediaDuration, "merge_time", time.Since(start), "error", result.Err)
+		}); failure != nil {
+			setRecordError(&result, failure)
 		}
-		r.app.Logger.Info("recording rotated", "username", r.cfg.Username, "path", result.Path, "status", result.Status, "media_duration", result.MediaDuration, "merge_time", time.Since(start), "error", result.Err)
 		done <- result
 	}()
 	return nil
-}
-
-func newTrack(name string, init []byte) (*os.File, error) {
-	f, err := os.CreateTemp("", "rec_"+name+"_*.bin")
-	if err != nil {
-		return nil, err
-	}
-	if err = writeAll(f, init); err != nil {
-		f.Close()
-		os.Remove(f.Name())
-		return nil, err
-	}
-	return f, nil
 }

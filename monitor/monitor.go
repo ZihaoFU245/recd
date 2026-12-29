@@ -8,8 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"recd/config"
 	"recd/recorder"
+
+	"recd/config"
 )
 
 const (
@@ -26,6 +27,7 @@ const (
 )
 
 type runningRecorder struct {
+	ctx     context.Context
 	worker  *recorder.Recorder
 	session uint64
 	cancel  context.CancelFunc
@@ -44,12 +46,18 @@ type streamStatus struct {
 	err       error
 }
 
-// Monitor supervises independent recording sessions. Network calls never hold
-// its mutex, so one slow room cannot delay another room's restart.
+type reloadRequest struct {
+	delta []config.ChannelConfig
+	done  chan struct{}
+}
+
+// Monitor supervises independent recording sessions. Its event loop owns all session state.
 type Monitor struct {
 	ctx *config.AppContext
 
-	mu          sync.Mutex
+	startup     sync.Mutex
+	started     bool
+	reloadCh    chan reloadRequest
 	configs     map[string]config.ChannelConfig
 	recorders   map[string]runningRecorder
 	checking    map[string]bool
@@ -86,6 +94,7 @@ func New(ctx *config.AppContext, configs []config.ChannelConfig) *Monitor {
 	runCtx, cancel := context.WithCancel(context.Background())
 	return &Monitor{
 		ctx:       ctx,
+		reloadCh:  make(chan reloadRequest),
 		configs:   active,
 		recorders: make(map[string]runningRecorder),
 		checking:  make(map[string]bool),
@@ -101,6 +110,9 @@ func New(ctx *config.AppContext, configs []config.ChannelConfig) *Monitor {
 }
 
 func (m *Monitor) Run() {
+	m.startup.Lock()
+	m.started = true
+	m.startup.Unlock()
 	defer func() {
 		if panicValue := recover(); panicValue != nil {
 			m.ctx.Logger.Error("monitor goroutine panic recovered",
@@ -113,11 +125,10 @@ func (m *Monitor) Run() {
 	}()
 
 	m.ctx.Logger.Info("monitor watching channels", "count", len(m.configs))
-	m.mu.Lock()
+
 	for username := range m.configs {
 		m.nextCheck[username] = time.Now()
 	}
-	m.mu.Unlock()
 
 	ticker := time.NewTicker(monitorTick)
 	defer ticker.Stop()
@@ -129,6 +140,9 @@ func (m *Monitor) Run() {
 			m.shutdown()
 			return
 
+		case request := <-m.reloadCh:
+			m.applyReload(request.delta)
+			close(request.done)
 		case result := <-m.resultCh:
 			m.handleResult(result)
 
@@ -141,7 +155,9 @@ func (m *Monitor) Run() {
 }
 
 func (m *Monitor) shutdown() {
-	m.cancel()
+	timer := time.AfterFunc(m.ctx.ShutdownTimeout, m.ctx.Abort)
+	defer timer.Stop()
+	m.Stop()
 	m.stopAll()
 	m.wg.Wait()
 }
@@ -156,8 +172,7 @@ func (m *Monitor) tick() {
 	if blocked || m.runCtx.Err() != nil {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+
 	var chosen string
 	var earliest time.Time
 	for username, due := range m.nextCheck {
@@ -181,6 +196,7 @@ func (m *Monitor) tick() {
 		return
 	}
 	m.ctx.Logger.Debug("room probe scheduled", "username", chosen, "overdue", now.Sub(m.nextCheck[chosen]))
+	config.ObservePeak(&m.ctx.ProbeDelay, now.Sub(m.nextCheck[chosen]))
 	m.checking[chosen] = true
 	delete(m.nextCheck, chosen)
 	m.wg.Go(func() {
@@ -211,9 +227,7 @@ func (m *Monitor) probeStreamStatus(username string) (status streamStatus) {
 }
 
 func (m *Monitor) handleStatus(status streamStatus) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.checking[status.username] = false
+	delete(m.checking, status.username)
 	if _, configured := m.configs[status.username]; !configured || m.runCtx.Err() != nil {
 		return
 	}
@@ -241,7 +255,7 @@ func (m *Monitor) handleStatus(status streamStatus) {
 	}
 
 	if _, recording := m.recorders[status.username]; !recording {
-		m.startRecorderLocked(status.username, status.hlsSource)
+		m.startRecorder(status.username, status.hlsSource)
 	} else {
 		if w := m.recorders[status.username].worker; w != nil {
 			w.UpdateSource(status.hlsSource)
@@ -253,7 +267,7 @@ func (m *Monitor) handleStatus(status streamStatus) {
 	m.nextCheck[status.username] = time.Now().Add(liveCheckInterval)
 }
 
-func (m *Monitor) startRecorderLocked(username, hlsSource string) {
+func (m *Monitor) startRecorder(username, hlsSource string) {
 	cfg, ok := m.configs[username]
 	if !ok {
 		return
@@ -262,10 +276,11 @@ func (m *Monitor) startRecorderLocked(username, hlsSource string) {
 	session := m.nextSession
 	runCtx, cancel := context.WithCancel(m.runCtx)
 	worker := recorder.New(m.ctx, cfg, hlsSource)
-	m.recorders[username] = runningRecorder{worker: worker, session: session, cancel: cancel}
+	m.recorders[username] = runningRecorder{ctx: runCtx, worker: worker, session: session, cancel: cancel}
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		defer cancel()
 		result := worker.Run(runCtx)
 		select {
 		case m.resultCh <- recordingResult{username: username, session: session, result: result}:
@@ -290,8 +305,6 @@ func (m *Monitor) handleResult(completed recordingResult) {
 		"error", result.Err,
 	)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	current, recording := m.recorders[completed.username]
 	if !recording || current.session != completed.session {
 		m.ctx.Logger.Debug("ignoring stale recorder result", "username", completed.username, "session", completed.session)
@@ -338,8 +351,29 @@ func retryDelay(attempt int) time.Duration {
 // Reload only updates in-memory state and stops replaced workers. The next
 // event-loop tick probes new or changed rooms without holding a mutex on I/O.
 func (m *Monitor) Reload(delta []config.ChannelConfig) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	// Before Run takes ownership callers may still configure the monitor.
+	m.startup.Lock()
+	if !m.started {
+		defer m.startup.Unlock()
+		m.applyReload(delta)
+		return
+	}
+	m.startup.Unlock()
+	req := reloadRequest{delta, make(chan struct{})}
+	select {
+	case m.reloadCh <- req:
+	case <-m.doneCh:
+		return
+	case <-m.stopCh:
+		return
+	}
+	select {
+	case <-req.done:
+	case <-m.doneCh:
+	}
+}
+
+func (m *Monitor) applyReload(delta []config.ChannelConfig) {
 	now := time.Now()
 	for _, cfg := range delta {
 		if cfg.IsPaused {
@@ -365,8 +399,6 @@ func (m *Monitor) Reload(delta []config.ChannelConfig) {
 }
 
 func (m *Monitor) stopAll() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	for username, current := range m.recorders {
 		m.ctx.Logger.Info("shutting down recorder", "username", username)
 		current.cancel()

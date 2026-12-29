@@ -21,6 +21,7 @@ import (
 )
 
 const maxResponseBodyBytes = 16 << 20
+const maxReusableBuffer = 2 << 20
 
 // requestError tells the monitor to obtain a fresh room session quickly.
 type requestError struct {
@@ -230,7 +231,10 @@ func (w *trackWorker) fetchPlaylist(ctx context.Context) (*m3u8.MediaPlaylist, e
 }
 
 func (w *trackWorker) run(ctx context.Context, initial *m3u8.MediaPlaylist, start int, events chan<- trackEvent, pollInterval time.Duration) {
-	err := w.collect(ctx, initial, start, events, pollInterval)
+	var err error
+	if failure := guardWorker(func() { err = w.collect(ctx, initial, start, events, pollInterval) }); failure != nil {
+		err = failure
+	}
 
 	// The supervisor drains one completion event per worker, and the channel is
 	// buffered so both workers can finish concurrently during cancellation.
@@ -291,6 +295,8 @@ func (w *trackWorker) appendSegment(segment *m3u8.MediaSegment, body []byte, seg
 			w.mediaStart = w.mediaEnd
 		}
 	}
+	w.app.Segments.Add(1)
+	w.app.Bytes.Add(int64(len(body)))
 	w.segmentsWritten++
 	w.lastProgress = time.Now()
 	w.duration += segment.Duration
@@ -410,6 +416,7 @@ func (w *trackWorker) downloadChecked(ctx context.Context, job *segmentJob, kind
 			interval = time.Second
 		}
 		delay := time.Duration(min(attempt+1, 5)) * interval
+		w.app.Retries.Add(1)
 		w.app.Logger.Warn("temporary HLS request failure; retrying", "username", w.username, "track", w.name, "attempt", attempt+1, "delay", delay, "error", err)
 		if err := waitFor(ctx, delay); err != nil {
 			return nil, &requestError{err: fmt.Errorf("%s recovery exhausted: %w", kind, errors.Join(lastErr, err))}
@@ -418,7 +425,14 @@ func (w *trackWorker) downloadChecked(ctx context.Context, job *segmentJob, kind
 }
 
 func (w *trackWorker) fetchBody(ctx context.Context, kind, requestURL string) ([]byte, error) {
-	if w.bodyBuf.Cap() > 2<<20 {
+	if strings.HasSuffix(kind, " segment") || strings.HasSuffix(kind, " init") {
+		release, err := w.app.Download(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+	if w.bodyBuf.Cap() > maxReusableBuffer {
 		w.bodyBuf = bytes.Buffer{}
 	}
 	w.bodyBuf.Reset()

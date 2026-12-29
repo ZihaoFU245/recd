@@ -536,3 +536,34 @@ func TestPublicRoomMissingURLIsIndeterminate(t *testing.T) {
 	}
 	mon.handleStatus(status)
 }
+
+func TestConcurrentStartupReload(t *testing.T) {
+	m := New(testContext(), nil)
+	go m.Run()
+	m.Reload([]config.ChannelConfig{{Username: "first"}})
+	m.Reload([]config.ChannelConfig{{Username: "first", IsPaused: true}})
+	m.Stop()
+	select {
+	case <-m.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown blocked")
+	}
+	if len(m.configs) != 0 {
+		t.Fatal("reload was not applied")
+	}
+}
+
+func TestRecorderReleasesSessionContext(t *testing.T) {
+	app := testContext()
+	m := New(app, []config.ChannelConfig{{Username: "test", Pattern: t.TempDir() + "/test"}})
+	defer m.Stop()
+	for range 100 {
+		m.startRecorder("test", "https://example.test/invalid")
+		session := m.recorders["test"]
+		m.handleResult(<-m.resultCh)
+		m.wg.Wait()
+		if session.ctx.Err() != context.Canceled {
+			t.Fatal("completed session remained attached to monitor")
+		}
+	}
+}

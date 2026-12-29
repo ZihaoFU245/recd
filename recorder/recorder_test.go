@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -335,10 +336,10 @@ func TestRecorderPreservesMediaAfterCaptureFailure(t *testing.T) {
 				}
 			}))
 			tempDir := t.TempDir()
-			t.Setenv("TMPDIR", tempDir)
+			app.WorkDir = tempDir
 			oldFinalizer := finalizeMediaFiles
 			t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
-			finalizeMediaFiles = func(_ trackDurations, video, audio, output string) error {
+			finalizeMediaFiles = func(_ context.Context, _ trackDurations, video, audio, output string) error {
 				for _, path := range []string{video, audio} {
 					body, err := os.ReadFile(path)
 					if err != nil || !bytes.Contains(body, []byte(".m4s")) {
@@ -361,7 +362,7 @@ func TestRecorderPreservesMediaAfterCaptureFailure(t *testing.T) {
 			if result.Filesize == 0 {
 				t.Fatal("captured media was not published")
 			}
-			files, err := filepath.Glob(filepath.Join(tempDir, "rec_*.bin"))
+			files, err := filepath.Glob(filepath.Join(tempDir, "session-*"))
 			if err != nil || len(files) != 0 {
 				t.Fatalf("raw tracks after successful merge = %v, %v", files, err)
 			}
@@ -370,7 +371,7 @@ func TestRecorderPreservesMediaAfterCaptureFailure(t *testing.T) {
 	}
 }
 
-func TestRecorderFetchesInitialTracksConcurrentlyAndUsesTMPDIR(t *testing.T) {
+func TestRecorderFetchesInitialTracksConcurrentlyAndUsesWorkDir(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Second)
 	videoStarted := make(chan struct{})
 	audioStarted := make(chan struct{})
@@ -414,12 +415,12 @@ func TestRecorderFetchesInitialTracksConcurrentlyAndUsesTMPDIR(t *testing.T) {
 	}))
 
 	tempDir := t.TempDir()
-	t.Setenv("TMPDIR", tempDir)
+	app.WorkDir = tempDir
 	outputDir := t.TempDir()
 	oldFinalizer := finalizeMediaFiles
 	t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
 	var videoPath, audioPath string
-	finalizeMediaFiles = func(_ trackDurations, video, audio, output string) error {
+	finalizeMediaFiles = func(_ context.Context, _ trackDurations, video, audio, output string) error {
 		videoPath, audioPath = video, audio
 		return os.WriteFile(output, []byte("valid-mkv"), 0644)
 	}
@@ -445,8 +446,8 @@ func TestRecorderFetchesInitialTracksConcurrentlyAndUsesTMPDIR(t *testing.T) {
 	if result.Status != StatusCompleted {
 		t.Fatalf("recording result = %+v", result)
 	}
-	if filepath.Dir(videoPath) != tempDir || filepath.Dir(audioPath) != tempDir {
-		t.Fatalf("TMPDIR not used: video=%q audio=%q", videoPath, audioPath)
+	if filepath.Dir(filepath.Dir(videoPath)) != tempDir || filepath.Dir(videoPath) != filepath.Dir(audioPath) {
+		t.Fatalf("work dir not used: video=%q audio=%q", videoPath, audioPath)
 	}
 	if _, err := os.Stat(result.Path); err != nil {
 		t.Fatalf("final output missing: %v", err)
@@ -472,7 +473,7 @@ func TestRecorderRemovesTracksWithoutCompleteMediaAfterStartupFailure(t *testing
 		}
 	}))
 	tempDir := t.TempDir()
-	t.Setenv("TMPDIR", tempDir)
+	app.WorkDir = tempDir
 	result := New(app, config.ChannelConfig{
 		Username: "expired",
 		Pattern:  filepath.Join(t.TempDir(), "{{.Username}}"),
@@ -481,7 +482,7 @@ func TestRecorderRemovesTracksWithoutCompleteMediaAfterStartupFailure(t *testing
 	if result.Status != StatusError || !result.FastRetry || !strings.Contains(result.Err.Error(), "HTTP 410") {
 		t.Fatalf("startup failure result = %+v", result)
 	}
-	files, err := filepath.Glob(filepath.Join(tempDir, "rec_*.bin"))
+	files, err := filepath.Glob(filepath.Join(tempDir, "session-*"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +581,7 @@ func TestFinalizeRecordingPublishesOnlyValidatedOutput(t *testing.T) {
 
 	oldFinalizer := finalizeMediaFiles
 	t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
-	finalizeMediaFiles = func(_ trackDurations, _, _, partial string) error {
+	finalizeMediaFiles = func(_ context.Context, _ trackDurations, _, _, partial string) error {
 		return os.WriteFile(partial, []byte("validated"), 0644)
 	}
 	result := Result{Status: StatusCompleted, Path: output}
@@ -601,7 +602,7 @@ func TestFinalizeRecordingRetainsBinsOnValidationFailure(t *testing.T) {
 
 	oldFinalizer := finalizeMediaFiles
 	t.Cleanup(func() { finalizeMediaFiles = oldFinalizer })
-	finalizeMediaFiles = func(_ trackDurations, _, _, _ string) error {
+	finalizeMediaFiles = func(_ context.Context, _ trackDurations, _, _, _ string) error {
 		return errors.New("ffprobe rejected output")
 	}
 	result := Result{Status: StatusCompleted, Path: output}
@@ -637,7 +638,7 @@ func TestRunFFmpegAndProbe(t *testing.T) {
 	if result.Status != StatusError || !errors.Is(result.Err, captureErr) || !result.FastRetry || result.Filesize == 0 {
 		t.Fatalf("finalize real media after capture failure: %+v", result)
 	}
-	if err := probeMediaFile(output); err != nil {
+	if err := checkOffsetAndDuration(t.Context(), output, trackDurations{}, math.NaN()); err != nil {
 		t.Fatal(err)
 	}
 	assertMissing(t, video)
@@ -682,6 +683,8 @@ func TestNextOutputPathAddsSequence(t *testing.T) {
 
 func testApp(transport http.RoundTripper) *config.AppContext {
 	app := config.NewAppContext(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, false)
+	app.WorkDir = os.TempDir()
+	app.ReserveMiB = 0
 	if transport != nil {
 		app.Resty.SetTransport(transport)
 	}
