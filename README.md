@@ -72,7 +72,10 @@ merge can cross it. A size or duration limit bounds the usual raw track size.
 On startup the daemon snapshots existing `session-*` directories before new
 recorders start. A background worker retries complete nonempty pairs with a
 valid manifest using the usual merge and validation checks. Successful publication
-removes the raw pair. Incomplete or invalid recordings stay available for manual
+removes the raw pair. If aligned tracks with saved timing end more than two
+seconds apart but pass the other checks, both finalization and startup recovery
+publish a `.partial.mkv` file. It keeps all available media, so the end has
+only audio or only video. Incomplete or invalid recordings stay available for manual
 inspection. The manifest contains the channel and absolute destination. Timing
 metadata is saved before merging when available. A crash during capture can
 leave a truncated fragment or missing timing metadata. Review stale

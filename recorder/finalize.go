@@ -24,6 +24,9 @@ type trackDurations struct {
 
 var finalizeMediaFiles = runFFmpegAndProbe
 
+// Only returned after all other checks, including decoding, have passed.
+var errUnequalTails = errors.New("validated tracks have unequal end times")
+
 func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, outputPath string, result *Result) {
 	// Capture errors describe why collection stopped, not whether the complete
 	// fragments already written are usable. Publish only after muxing and probing;
@@ -78,7 +81,10 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 		"video_size", videoSize,
 		"audio_size", audioSize,
 	)
-	if err := finalizeMediaFiles(ctx, result.expected, videoPath, audioPath, partialPath); err != nil {
+	validation := finalizeMediaFiles(ctx, result.expected, videoPath, audioPath, partialPath)
+	if errors.Is(validation, errUnequalTails) && ctx.Err() == nil {
+		outputPath = strings.TrimSuffix(outputPath, ".mkv") + ".partial.mkv"
+	} else if err := validation; err != nil {
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("finalize media: %w", errors.Join(err, ctx.Err())))
 		return
@@ -101,6 +107,9 @@ func finalizeRecording(app *config.AppContext, username, videoPath, audioPath, o
 		result.Status = StatusError
 		result.Err = errors.Join(result.Err, fmt.Errorf("published output is empty"))
 		return
+	}
+	if validation != nil {
+		app.Logger.Warn("published partial recording with unmatched tail", "path", outputPath, "reason", validation)
 	}
 	removeTempFile(app, username, "video", videoPath)
 	removeTempFile(app, username, "audio", audioPath)
@@ -254,31 +263,60 @@ func checkOffsetAndDuration(ctx context.Context, path string, expected trackDura
 	if !math.IsNaN(offset) && math.Abs(starts.audio-starts.video-offset) > 0.002 {
 		return fmt.Errorf("merged audio offset %.6fs, expected %.6fs", starts.audio-starts.video, offset)
 	}
-	if ends.video > 0 && ends.audio > 0 && math.Abs(ends.video-ends.audio) > 2 {
-		return fmt.Errorf("unbalanced recording: video %.3fs audio %.3fs", ends.video, ends.audio)
-	}
 	duration, err := strconv.ParseFloat(metadata.Format.Duration, 64)
 	if err != nil || duration <= 0 || duration+0.5 < max(expected.video, expected.audio) || math.IsNaN(duration) || math.IsInf(duration, 0) {
 		return fmt.Errorf("ffprobe returned invalid duration %q", metadata.Format.Duration)
 	}
-	// Stream copy can succeed even when a decoder cannot produce frames.
-	// Fully decode short files. Bound CPU cost for long recordings by checking
-	// the first and last two seconds, including both mapped streams.
+	unequal := ends.video > 0 && ends.audio > 0 && math.Abs(ends.video-ends.audio) > 2
+	if unequal {
+		// Never infer a partial from combined streams or unknown capture timing.
+		if !expected.hasOffset || expected.video <= 0 || expected.audio <= 0 ||
+			math.IsNaN(offset) || math.Abs(offset) > maxInitialAVOffset.Seconds() ||
+			min(ends.video, ends.audio) <= max(starts.video, starts.audio) {
+			return fmt.Errorf("unbalanced recording: video %.3fs audio %.3fs", ends.video, ends.audio)
+		}
+	}
+	if err := validateDecoding(ctx, path, duration, ends, unequal); err != nil {
+		return err
+	}
+	if unequal {
+		return fmt.Errorf("%w: video %.3fs audio %.3fs", errUnequalTails, ends.video, ends.audio)
+	}
+	return nil
+}
+
+// Fully decode short files. For longer files sample the beginning and end.
+func validateDecoding(ctx context.Context, path string, duration float64, ends trackDurations, unequal bool) error {
 	if duration <= 30 {
 		return decodeWindow(ctx, path, 0, duration)
 	}
 	if err := decodeWindow(ctx, path, 0, 2); err != nil {
 		return err
 	}
-	return decodeWindow(ctx, path, duration-2, 2)
+	if !unequal {
+		return decodeWindow(ctx, path, duration-2, 2)
+	}
+	// The final window contains only one stream. Sample each track at its own end.
+	if err := decodeStreams(ctx, path, max(0, ends.video-2), 2, "0:v:0"); err != nil {
+		return err
+	}
+	return decodeStreams(ctx, path, max(0, ends.audio-2), 2, "0:a:0")
 }
 
 func decodeWindow(ctx context.Context, path string, start, length float64) error {
+	return decodeStreams(ctx, path, start, length, "0:v:0", "0:a:0")
+}
+
+func decodeStreams(ctx context.Context, path string, start, length float64, streams ...string) error {
 	args := []string{"-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output_stream", "-err_detect", "explode", "-threads", "2"}
 	if start > 0 {
 		args = append(args, "-ss", fmt.Sprintf("%.6f", start))
 	}
-	args = append(args, "-i", path, "-t", fmt.Sprintf("%.6f", length), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")
+	args = append(args, "-i", path, "-t", fmt.Sprintf("%.6f", length))
+	for _, stream := range streams {
+		args = append(args, "-map", stream)
+	}
+	args = append(args, "-f", "null", "-")
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -309,13 +347,18 @@ func fileSize(path string) int64 {
 // Both paths are in the same directory. A hard link publishes a fully written
 // file atomically and fails if another session won the name during capture.
 func publishMedia(partial, preferred string) (string, error) {
+	suffix := ".mkv"
+	if strings.HasSuffix(preferred, ".partial.mkv") {
+		suffix = ".partial.mkv"
+	}
+	base := strings.TrimSuffix(preferred, suffix)
 	path := preferred
 	for n := 1; n <= maxOutputPathTries; n++ {
 		err := os.Link(partial, path)
 		if !errors.Is(err, os.ErrExist) {
 			return path, err
 		}
-		path = fmt.Sprintf("%s_%d.mkv", strings.TrimSuffix(preferred, ".mkv"), n)
+		path = fmt.Sprintf("%s_%d%s", base, n, suffix)
 	}
 	return "", fmt.Errorf("no free output path for %s", preferred)
 }

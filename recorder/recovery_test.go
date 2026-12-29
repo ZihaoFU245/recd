@@ -147,14 +147,22 @@ func TestMediaValidation(t *testing.T) {
 }
 
 func TestPublishDoesNotReplaceExistingOutput(t *testing.T) {
-	dir := t.TempDir()
-	target := writeFile(t, dir, "output.mkv", []byte("old"))
-	partial := writeFile(t, dir, "new.part", []byte("new"))
-	path, err := publishMedia(partial, target)
-	old, _ := os.ReadFile(target)
-	newBody, _ := os.ReadFile(path)
-	if err != nil || string(old) != "old" || string(newBody) != "new" {
-		t.Fatalf("%s %v", path, err)
+	for _, suffix := range []string{".mkv", ".partial.mkv"} {
+		dir := t.TempDir()
+		target := writeFile(t, dir, "output"+suffix, []byte("old"))
+		partial := writeFile(t, dir, "new.part", []byte("new"))
+		path, err := publishMedia(partial, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(dir, "output_1"+suffix); path != want {
+			t.Fatalf("published %q, want %q", path, want)
+		}
+		old, _ := os.ReadFile(target)
+		newBody, _ := os.ReadFile(path)
+		if string(old) != "old" || string(newBody) != "new" {
+			t.Fatalf("unexpected contents: original %q published %q", old, newBody)
+		}
 	}
 }
 

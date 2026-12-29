@@ -2,6 +2,7 @@ package recorder
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -200,5 +201,85 @@ func TestMissingRetryCutoffRequiresConsecutive404s(t *testing.T) {
 		if retired && (calls != 4 || err == nil) || !retired && (calls != 5 || err != nil) {
 			t.Fatalf("retired=%t calls=%d err=%v", retired, calls, err)
 		}
+	}
+}
+
+func TestRecoverUnequalTails(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	for _, tc := range []struct{ video, audio int }{{4, 8}, {34, 24}, {24, 34}} {
+		t.Run(fmt.Sprintf("video%d-audio%d", tc.video, tc.audio), func(t *testing.T) {
+			app := testApp(nil)
+			app.WorkDir = t.TempDir()
+			dest := filepath.Join(t.TempDir(), "output.mkv")
+			r := New(app, config.ChannelConfig{Username: "test"}, "")
+			v, a, err := r.newPair(dest, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.Close()
+			a.Close()
+			dir := filepath.Dir(v.Name())
+			cmd := exec.Command("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=size=160x90:rate=25", "-f", "lavfi", "-i", "anullsrc=r=48000",
+				"-map", "0:v", "-t", fmt.Sprint(tc.video), "-c:v", "mpeg4", "-f", "mp4", v.Name(),
+				"-map", "1:a", "-t", fmt.Sprint(tc.audio), "-c:a", "aac", "-f", "mp4", a.Name())
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+			// A genuinely short track must still block publication.
+			want := trackDurations{video: float64(tc.video + 5), audio: float64(tc.audio), hasOffset: true}
+			if err := saveExpectations(v.Name(), a.Name(), want); err != nil {
+				t.Fatal(err)
+			}
+			if err := recoverPair(app, dir); err == nil || !strings.Contains(err.Error(), "short video") {
+				t.Fatalf("short track error = %v", err)
+			}
+			want.video = float64(tc.video)
+			if err := saveExpectations(v.Name(), a.Name(), want); err != nil {
+				t.Fatal(err)
+			}
+			if err := recoverPair(app, dir); err != nil {
+				t.Fatal(err)
+			}
+			output := filepath.Join(filepath.Dir(dest), "output.partial.mkv")
+			assertPacketSpan(t, output, "v:0", float64(tc.video))
+			assertPacketSpan(t, output, "a:0", float64(tc.audio))
+			for _, path := range []string{dest, dir} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("unexpected path %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+// Measure the encoded timeline independently of the Matroska duration tags.
+func assertPacketSpan(t *testing.T, path, stream string, want float64) {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", stream,
+		"-show_entries", "packet=pts_time,duration_time", "-of", "json", path).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probe struct {
+		Packets []struct {
+			PTS      float64 `json:"pts_time,string"`
+			Duration float64 `json:"duration_time,string"`
+		}
+	}
+	if err := json.Unmarshal(out, &probe); err != nil {
+		t.Fatal(err)
+	}
+	start, end := math.Inf(1), math.Inf(-1)
+	for _, packet := range probe.Packets {
+		start = min(start, packet.PTS)
+		end = max(end, packet.PTS+packet.Duration)
+	}
+	// Allow one video frame or two AAC packets for encoder padding and rounding.
+	if got := end - start; math.Abs(got-want) > 0.05 {
+		t.Fatalf("%s packet span %.3fs, want %.3fs", stream, got, want)
 	}
 }
